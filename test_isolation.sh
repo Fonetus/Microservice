@@ -9,9 +9,8 @@ echo ""
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Функция проверки TCP-соединения
 check_tcp() {
     local container=$1
     local target=$2
@@ -21,13 +20,13 @@ check_tcp() {
     result=$(docker exec $container python3 -c "import socket; s=socket.socket(); s.settimeout(2); s.connect(('$target', $port)); print('OK')" 2>&1)
 
     if [ "$result" = "OK" ] && [ "$expected" = "ALLOW" ]; then
-        echo -e "${GREEN}✅ ALLOWED${NC} - $container -> $target:$port"
+        echo -e "${GREEN}  ALLOWED${NC} - $container -> $target:$port"
         return 0
     elif [ "$result" != "OK" ] && [ "$expected" = "DENY" ]; then
-        echo -e "${GREEN}✅ DENIED${NC} - $container -> $target:$port (isolation works)"
+        echo -e "${GREEN}  DENIED${NC} - $container -> $target:$port (isolation works)"
         return 0
     else
-        echo -e "${RED}❌ SECURITY ERROR${NC} - $container -> $target:$port (expected: $expected, got: $result)"
+        echo -e "${RED}  SECURITY ERROR${NC} - $container -> $target:$port (expected: $expected, got: $result)"
         return 1
     fi
 }
