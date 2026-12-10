@@ -20,7 +20,7 @@ docker exec ${CONTAINER} mkdir -p ${BACKUP_DIR}
 # Создание дампа с проверкой через pipefail
 docker exec ${CONTAINER} sh -c "
   set -o pipefail
-  pg_dump -U ${DB_USER} -d ${DB_NAME} | gzip > ${BACKUP_FILE}
+  pg_dump -U ${DB_USER} -d ${DB_NAME} --clean --if-exists | gzip > ${BACKUP_FILE}
 "
 
 EXIT_CODE=$?
