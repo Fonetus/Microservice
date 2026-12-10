@@ -51,7 +51,7 @@ docker run -d \
          iptables -A OUTPUT -d 10.10.3.3 -j DROP && \
          docker-entrypoint.sh rabbitmq-server"
 
-sleep 40
+sleep 60
 
 docker build -t cinema_booking_app .
 
