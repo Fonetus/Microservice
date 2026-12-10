@@ -18,7 +18,7 @@ docker run -d \
   --restart always \
   --cap-add NET_ADMIN \
   postgres:15 \
-  sh -c "apt-get update && apt-get install -y iptables && \
+  sh -c "apt-get update && apt-get install -y iptables python3 && \
          iptables -A OUTPUT -d 10.10.2.0/28 -j DROP && \
          iptables -A OUTPUT -d 10.10.3.3 -j DROP && \
          iptables -A OUTPUT -d 10.10.3.4 -j DROP && \
@@ -31,7 +31,7 @@ docker run -d \
   --restart always \
   --cap-add NET_ADMIN \
   redis:7 \
-  sh -c "apt-get update && apt-get install -y iptables && \
+  sh -c "apt-get update && apt-get install -y iptables python3 && \
          iptables -A OUTPUT -d 10.10.2.0/28 -j DROP && \
          iptables -A OUTPUT -d 10.10.3.2 -j DROP && \
          iptables -A OUTPUT -d 10.10.3.4 -j DROP && \
@@ -45,7 +45,7 @@ docker run -d \
   --restart always \
   --cap-add NET_ADMIN \
   rabbitmq:3-management \
-  sh -c "apt-get update && apt-get install -y iptables && \
+  sh -c "apt-get update && apt-get install -y iptables python3 && \
          iptables -A OUTPUT -d 10.10.2.0/28 -j DROP && \
          iptables -A OUTPUT -d 10.10.3.2 -j DROP && \
          iptables -A OUTPUT -d 10.10.3.3 -j DROP && \
