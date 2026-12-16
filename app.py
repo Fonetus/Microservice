@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 from contextlib import asynccontextmanager
 
 import asyncpg
@@ -13,19 +14,22 @@ from typing import List, Optional
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-DB_HOST = "10.10.3.2"
-DB_PORT = 5432
-DB_USER = "cinema_user"
-DB_PASSWORD = "cinema_secret_password"
-DB_NAME = "cinema_db"
+# Настройки читаются из переменных окружения (их передаёт run.sh из файла .env).
+# Адреса по умолчанию соответствуют схеме зон из firewall_rules.md.
+# Пароли значений по умолчанию не имеют: без них приложение не запустится.
+DB_HOST = os.environ.get("DB_HOST", "10.10.3.2")
+DB_PORT = int(os.environ.get("DB_PORT", "5432"))
+DB_USER = os.environ.get("DB_USER", "cinema_user")
+DB_PASSWORD = os.environ["DB_PASSWORD"]
+DB_NAME = os.environ.get("DB_NAME", "cinema_db")
 
-REDIS_HOST = "10.10.3.3"
-REDIS_PORT = 6379
-CACHE_TTL = 300
+REDIS_HOST = os.environ.get("REDIS_HOST", "10.10.3.3")
+REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+CACHE_TTL = int(os.environ.get("CACHE_TTL", "300"))
 
-RABBITMQ_HOST = "10.10.3.4"
-RABBITMQ_USER = "admin"
-RABBITMQ_PASS = "admin"
+RABBITMQ_HOST = os.environ.get("RABBITMQ_HOST", "10.10.3.4")
+RABBITMQ_USER = os.environ.get("RABBITMQ_USER", "admin")
+RABBITMQ_PASS = os.environ["RABBITMQ_PASS"]
 EXCHANGE_NAME = "cinema_events"
 QUEUE_NAME = "movie_events"
 ROUTING_KEY = "movie.created"
@@ -34,6 +38,7 @@ db_pool: Optional[asyncpg.Pool] = None
 redis_client: Optional[redis.Redis] = None
 rabbit_connection = None
 rabbit_channel = None
+rabbit_exchange = None
 
 class MovieCreate(BaseModel):
     title: str
@@ -47,7 +52,7 @@ class Movie(MovieCreate):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global db_pool, redis_client, rabbit_connection, rabbit_channel
+    global db_pool, redis_client, rabbit_connection, rabbit_channel, rabbit_exchange
 
     # PostgreSQL
     db_pool = await asyncpg.create_pool(
@@ -75,9 +80,10 @@ async def lifespan(app: FastAPI):
         f"amqp://{RABBITMQ_USER}:{RABBITMQ_PASS}@{RABBITMQ_HOST}/"
     )
     rabbit_channel = await rabbit_connection.channel()
-    exchange = await rabbit_channel.declare_exchange(EXCHANGE_NAME, "direct", durable=True)
+    # Exchange сохраняем в глобальной переменной: он нужен create_movie для публикации
+    rabbit_exchange = await rabbit_channel.declare_exchange(EXCHANGE_NAME, "direct", durable=True)
     queue = await rabbit_channel.declare_queue(QUEUE_NAME, durable=True)
-    await queue.bind(exchange, routing_key=ROUTING_KEY)
+    await queue.bind(rabbit_exchange, routing_key=ROUTING_KEY)
 
     # Запуск consumer в фоне
     asyncio.create_task(consume_messages(queue))
@@ -116,7 +122,9 @@ async def create_movie(movie: MovieCreate):
 
     # 3. Публикация события в RabbitMQ
     event = {"event": "movie_created", "movie_id": movie_id, "title": movie.title}
-    await rabbit_channel.default_exchange.publish(
+    # Публикуем в НАШ exchange: routing_key должен совпадать с ключом привязки очереди.
+    # (default_exchange маршрутизирует по имени очереди, и событие терялось бы.)
+    await rabbit_exchange.publish(
         Message(body=json.dumps(event).encode(), delivery_mode=2),
         routing_key=ROUTING_KEY
     )
