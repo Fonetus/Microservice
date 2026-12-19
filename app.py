@@ -2,12 +2,13 @@ import asyncio
 import json
 import logging
 import os
+import socket
 from contextlib import asynccontextmanager
 
 import asyncpg
 import redis.asyncio as redis
 from aio_pika import connect_robust, Message
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from typing import List, Optional
 
@@ -99,6 +100,17 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Cinema Booking Service", lifespan=lifespan)
+
+# Имя реплики (hostname контейнера). Добавляется в каждый ответ: по заголовку X-Served-By
+# видно, какая реплика обработала запрос (нагрузочный тест строит по нему распределение).
+SERVED_BY = socket.gethostname()
+
+
+@app.middleware("http")
+async def add_served_by_header(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Served-By"] = SERVED_BY
+    return response
 
 
 # ---------- СЦЕНАРИЙ 1: ЗАПИСЬ ----------
