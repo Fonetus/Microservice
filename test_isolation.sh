@@ -32,6 +32,11 @@ finally:
     s.close()
 "
 
+# Реплики приложения и их адреса в Internal и Data Zone
+APPS=$(docker ps --format '{{.Names}}' | grep -E '^cinema_booking_app_[0-9]+$' | sort -V)
+if [ -z "$APPS" ]; then echo "Реплики приложения не запущены: сначала ./run.sh"; exit 1; fi
+net_ip() { docker inspect -f "{{(index .NetworkSettings.Networks \"$2\").IPAddress}}" "$1"; }
+
 # Проверка из работающего контейнера
 check_tcp() {
     local src_container=$1 dst_ip=$2 dst_port=$3 expected=$4
@@ -40,14 +45,13 @@ check_tcp() {
     report "$src_container -> $dst_ip:$dst_port" "$expected" "$result"
 }
 
-# Проверка из временного "чужого" контейнера в зоне данных (адрес 10.10.3.9),
-# которого нет в списке разрешённых: проверяет ВХОДЯЩИЕ правила хранилищ
+# Проверка из временного "чужого" контейнера в указанной сети (его адреса нет в списках разрешённых)
 check_tcp_intruder() {
-    local dst_ip=$1 dst_port=$2 expected=$3
+    local network=$1 src_ip=$2 dst_ip=$3 dst_port=$4 expected=$5
     local result
-    result=$(docker run --rm --network cinema_data_net --ip 10.10.3.9 \
+    result=$(docker run --rm --network "$network" --ip "$src_ip" \
         --entrypoint python cinema_booking_app -c "$PY_CHECK" "$dst_ip" "$dst_port" 2>/dev/null)
-    report "intruder(10.10.3.9) -> $dst_ip:$dst_port" "$expected" "$result"
+    report "intruder($network, $src_ip) -> $dst_ip:$dst_port" "$expected" "$result"
 }
 
 # Проверка с хоста (опубликованные порты)
@@ -58,22 +62,25 @@ check_host() {
     report "host -> 127.0.0.1:$port" "$expected" "$result"
 }
 
-echo "1. Testing ALLOWED connections (booking-service -> Data Zone)..."
+echo "1. Testing ALLOWED connections (each replica -> Data Zone)..."
 echo "---------------------------------------------------------------"
-check_tcp "cinema_booking_app" "10.10.3.2" "5432" "ALLOWED"
-check_tcp "cinema_booking_app" "10.10.3.3" "6379" "ALLOWED"
-check_tcp "cinema_booking_app" "10.10.3.4" "5672" "ALLOWED"
+for app in $APPS; do
+    check_tcp "$app" "10.10.3.2" "5432" "ALLOWED"
+    check_tcp "$app" "10.10.3.3" "6379" "ALLOWED"
+    check_tcp "$app" "10.10.3.4" "5672" "ALLOWED"
+done
 
 echo ""
-echo "2. Testing DENIED connections (Data Zone -> Internal Zone / booking-service)..."
+echo "2. Testing DENIED connections (Data Zone -> every replica, both addresses)..."
 echo "---------------------------------------------------------------"
-check_tcp "cinema_postgres" "10.10.2.2" "8000" "DENIED"
-check_tcp "cinema_redis" "10.10.2.2" "8000" "DENIED"
-check_tcp "cinema_rabbitmq" "10.10.2.2" "8000" "DENIED"
-echo "-- адрес приложения в зоне данных (10.10.3.5) --"
-check_tcp "cinema_postgres" "10.10.3.5" "8000" "DENIED"
-check_tcp "cinema_redis" "10.10.3.5" "8000" "DENIED"
-check_tcp "cinema_rabbitmq" "10.10.3.5" "8000" "DENIED"
+for app in $APPS; do
+    internal_ip=$(net_ip "$app" cinema_internal_net)   # 10.10.2.x
+    data_ip=$(net_ip "$app" cinema_data_net)           # 10.10.3.x
+    for store in cinema_postgres cinema_redis cinema_rabbitmq; do
+        check_tcp "$store" "$internal_ip" "8000" "DENIED"
+        check_tcp "$store" "$data_ip" "8000" "DENIED"
+    done
+done
 
 echo ""
 echo "3. Testing DENIED connections (Data Zone internal isolation)..."
@@ -88,21 +95,32 @@ check_tcp "cinema_rabbitmq" "10.10.3.3" "6379" "DENIED"
 echo ""
 echo "4. Testing DENIED incoming connections (foreign host in Data Zone -> storages)..."
 echo "---------------------------------------------------------------"
-check_tcp_intruder "10.10.3.2" "5432" "DENIED"
-check_tcp_intruder "10.10.3.3" "6379" "DENIED"
-check_tcp_intruder "10.10.3.4" "5672" "DENIED"
+check_tcp_intruder cinema_data_net 10.10.3.14 "10.10.3.2" "5432" "DENIED"
+check_tcp_intruder cinema_data_net 10.10.3.14 "10.10.3.3" "6379" "DENIED"
+check_tcp_intruder cinema_data_net 10.10.3.14 "10.10.3.4" "5672" "DENIED"
 
 echo ""
-echo "5. Testing published ports on the host..."
+echo "5. Public Zone: only HAProxy is reachable, replicas and storages are not..."
+echo "---------------------------------------------------------------"
+check_tcp_intruder cinema_public_net 10.10.1.9 "10.10.1.2" "8000" "ALLOWED"   # вход через HAProxy
+for app in $APPS; do
+    check_tcp_intruder cinema_public_net 10.10.1.9 "$(net_ip "$app" cinema_internal_net)" "8000" "DENIED"
+done
+check_tcp_intruder cinema_public_net 10.10.1.9 "10.10.3.2" "5432" "DENIED"
+check_tcp_intruder cinema_public_net 10.10.1.9 "10.10.3.3" "6379" "DENIED"
+
+echo ""
+echo "6. Testing published ports on the host..."
 echo "---------------------------------------------------------------"
 check_host 5432 "DENIED"
 check_host 6379 "DENIED"
 check_host 5672 "DENIED"
 check_host 15672 "ALLOWED"   # консоль RabbitMQ, только для разработки (127.0.0.1)
-check_host 8000 "ALLOWED"    # API приложения
+check_host 8000 "ALLOWED"    # API через HAProxy
+check_host 8404 "ALLOWED"    # статистика HAProxy (127.0.0.1)
 
 echo ""
-echo "6. Showing FireWall rules inside containers..."
+echo "7. Showing FireWall rules inside containers..."
 echo "---------------------------------------------------------------"
 for c in cinema_postgres cinema_redis cinema_rabbitmq; do
     echo "$c INPUT/OUTPUT chains:"
