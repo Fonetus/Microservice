@@ -287,7 +287,9 @@ async def get_movie(
 
 
 @app.get("/movies", response_model=List[Movie])
-async def list_movies():
+async def list_movies(
+        user: dict = Depends(require_permission("read"))
+):
     rows = await db_pool.fetch("SELECT id, title, genre, duration_minutes FROM movies")
     return [Movie(**dict(r)) for r in rows]
 
