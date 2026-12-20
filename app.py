@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 import asyncpg
 import redis.asyncio as redis
 from aio_pika import connect_robust, Message
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 
