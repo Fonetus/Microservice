@@ -549,12 +549,14 @@ async def delete_role(name: str, request: Request, who: Principal = Depends(requ
         raise HTTPException(status_code=404, detail="Role not found")
     if role["builtin"]:
         raise HTTPException(status_code=409, detail="Built-in roles cannot be deleted")
-    try:
-        await db_pool.execute("DELETE FROM roles WHERE name = $1", name)
-    except asyncpg.ForeignKeyViolationError:
-        raise HTTPException(status_code=409, detail="Role is assigned to users")
-    seclog.info("role_deleted by=%s role=%s ip=%s", who.username, name, client_ip(request))
 
+    # Проверяем, есть ли пользователи с этой ролью
+    used = await db_pool.fetchval("SELECT 1 FROM users WHERE role = $1 LIMIT 1", name)
+    if used:
+        raise HTTPException(status_code=409, detail="Role is assigned to users")
+
+    await db_pool.execute("DELETE FROM roles WHERE name = $1", name)
+    seclog.info("role_deleted by=%s role=%s ip=%s", who.username, name, client_ip(request))
 
 # ---------- Управление ACL ----------
 def _acl_out(r) -> dict:
