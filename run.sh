@@ -202,6 +202,6 @@ wait_for cinema_haproxy docker exec cinema_booking_app_1 python -c "import urlli
 
 docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
 echo ""
-echo "API:                 http://localhost:8000   (через HAProxy)"
-echo "Статистика HAProxy:  http://localhost:8404/stats"
+echo "API:                 https://localhost:8000   (через HAProxy, TLS)"
+echo "Статистика HAProxy:  https://localhost:8404/stats"
 echo "Нагрузочный тест:    ./loadtest.sh 30 50 мой_сценарий"
