@@ -28,6 +28,32 @@ case "$LB_ALGORITHM" in roundrobin|leastconn|random|source) ;; *) echo "!!! LB_A
 
 echo "Реплик: $REPLICAS, алгоритм: $LB_ALGORITHM, лимиты реплики: $APP_CPUS CPU / $APP_MEMORY"
 
+# Генерация TLS сертификатов (если нет)
+if [ ! -f certs/server.pem ]; then
+  echo "Генерация TLS сертификатов..."
+  mkdir -p certs
+
+  # CA
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout certs/ca.key -out certs/ca.crt \
+    -days 365 -subj "/CN=Cinema Booking CA" 2>/dev/null
+
+  # Сертификат сервера
+  openssl req -newkey rsa:2048 -nodes \
+    -keyout certs/server.key -out certs/server.csr \
+    -subj "/CN=cinema.local" 2>/dev/null
+
+  openssl x509 -req -in certs/server.csr \
+    -CA certs/ca.crt -CAkey certs/ca.key -CAcreateserial \
+    -out certs/server.crt -days 365 \
+    -extfile <(printf "subjectAltName=DNS:cinema.local,DNS:localhost,IP:127.0.0.1") 2>/dev/null
+
+  # Объединить для HAProxy
+  cat certs/server.crt certs/server.key > certs/server.pem
+  chmod 600 certs/server.key certs/ca.key
+  echo "!!! Сертификаты сгенерированы"
+fi
+
 # Ждёт, пока команда завершится успешно (не дольше 180 секунд)
 wait_for() {
   local name=$1; shift
@@ -162,6 +188,7 @@ docker create \
   --name cinema_haproxy \
   --network cinema_public_net --ip 10.10.1.2 \
   -p 8000:8000 -p 127.0.0.1:8404:8404 \
+  -v "$(pwd)/certs:/usr/local/etc/haproxy/certs:ro" \
   -v "$(pwd)/haproxy/haproxy.generated.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
   --restart always \
   haproxy:2.8-alpine >/dev/null
