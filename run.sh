@@ -181,7 +181,9 @@ TPL=${TPL//__SERVERS__/$SERVERS}
 printf '%s\n' "$TPL" > haproxy/haproxy.generated.cfg
 
 # Проверяем конфиг до запуска: ошибка в нём не должна оставить систему без входа
-docker run --rm -v "$(pwd)/haproxy/haproxy.generated.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
+docker run --rm \
+  -v "$(pwd)/haproxy/haproxy.generated.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
+  - v "$(pwd)/certs:/usr/local/etc/haproxy/certs:ro" \
   haproxy:2.8-alpine haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg
 
 docker create \
