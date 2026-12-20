@@ -329,6 +329,22 @@ async def login(req: LoginRequest):
     token = create_token(row["id"], row["role"])
     return {"access_token": token, "role": row["role"]}
 
+@app.post("/auth/register", status_code=201)
+async def register(req: UserCreate):
+    """Регистрация без токена — создаёт пользователя с ролью viewer по умолчанию."""
+    exists = await db_pool.fetchval(
+        "SELECT id FROM users WHERE username = $1", req.username
+    )
+    if exists:
+        raise HTTPException(status_code=409, detail="Username already exists")
+
+    password_hash = hash_password(req.password)
+    row = await db_pool.fetchrow(
+        "INSERT INTO users (username, password_hash, role) VALUES ($1, $2, $3) RETURNING id, username, role",
+        req.username, password_hash, "viewer"  # Принудительно viewer — нельзя зарегистрироваться сразу как admin
+    )
+    return dict(row)
+
 @app.post("/users", status_code=201)
 async def create_user(req: UserCreate, user=Depends(require_permission("manage_users"))):
     password_hash = hash_password(req.password)
