@@ -1,0 +1,16 @@
+# Секреты и данные
+.env
+backups/
+
+# IDE и окружение
+.idea/
+.venv/
+__pycache__/
+
+# Сгенерированный конфиг HAProxy и результаты нагрузочных тестов
+haproxy/haproxy.generated.cfg
+loadtest/results/
+
+# Сертификаты и ключи (генерируются ./certs/pki.sh, в репозиторий не попадают)
+certs/ca/
+certs/live/
