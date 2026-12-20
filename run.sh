@@ -157,6 +157,7 @@ for i in $(seq 1 "$REPLICAS"); do
     -e DB_HOST=10.10.3.2 -e REDIS_HOST=10.10.3.3 -e RABBITMQ_HOST=10.10.3.4 \
     -e DB_USER="$DB_USER" -e DB_PASSWORD="$DB_PASSWORD" -e DB_NAME="$DB_NAME" \
     -e RABBITMQ_USER="$RABBITMQ_USER" -e RABBITMQ_PASS="$RABBITMQ_PASS" \
+    -e JWT_SECRET="$JWT_SECRET" \
     --restart always \
     cinema_booking_app >/dev/null
   docker network connect --ip "10.10.3.$((4 + i))" cinema_data_net "$name"
