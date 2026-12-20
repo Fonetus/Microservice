@@ -16,6 +16,18 @@ set -a
 set +a
 : "${DB_USER:?нужно задать DB_USER в .env}" "${DB_PASSWORD:?нужно задать DB_PASSWORD в .env}" "${DB_NAME:?нужно задать DB_NAME в .env}"
 : "${RABBITMQ_USER:?нужно задать RABBITMQ_USER в .env}" "${RABBITMQ_PASS:?нужно задать RABBITMQ_PASS в .env}"
+: "${ADMIN_PASSWORD:?нужно задать ADMIN_PASSWORD в .env (пароль первого администратора приложения)}"
+ADMIN_USER=${ADMIN_USER:-admin}
+if [ "${#ADMIN_PASSWORD}" -lt 8 ]; then echo "!!! ADMIN_PASSWORD короче 8 символов"; exit 1; fi
+if grep -q '^[A-Z_]*=change_me' .env; then echo "!!! В .env остались значения change_me_*: для учебного стенда можно, для чего-то реального - нельзя."; fi
+
+# ---------- Сертификаты TLS (ДЗ 7) ----------
+# Если сертификатов ещё нет, создаём учебный CA и два сертификата (certs/pki.sh). Они лежат в certs/live
+# и монтируются в контейнеры только на чтение. Приватный ключ CA (certs/ca) в контейнеры не попадает.
+if [ ! -f certs/live/edge.pem ] || [ ! -f certs/live/app.crt ]; then
+  echo "Сертификатов нет: создаём CA и сертификаты (certs/pki.sh init)"
+  ./certs/pki.sh init
+fi
 
 # Параметры балансировки (значения по умолчанию)
 REPLICAS=${CLI_REPLICAS:-${REPLICAS:-3}}              # число реплик booking-service
@@ -28,32 +40,6 @@ case "$LB_ALGORITHM" in roundrobin|leastconn|random|source) ;; *) echo "!!! LB_A
 
 echo "Реплик: $REPLICAS, алгоритм: $LB_ALGORITHM, лимиты реплики: $APP_CPUS CPU / $APP_MEMORY"
 
-# Генерация TLS сертификатов (если нет)
-if [ ! -f certs/server.pem ]; then
-  echo "Генерация TLS сертификатов..."
-  mkdir -p certs
-
-  # CA
-  openssl req -x509 -newkey rsa:2048 -nodes \
-    -keyout certs/ca.key -out certs/ca.crt \
-    -days 365 -subj "/CN=Cinema Booking CA" 2>/dev/null
-
-  # Сертификат сервера
-  openssl req -newkey rsa:2048 -nodes \
-    -keyout certs/server.key -out certs/server.csr \
-    -subj "/CN=cinema.local" 2>/dev/null
-
-  openssl x509 -req -in certs/server.csr \
-    -CA certs/ca.crt -CAkey certs/ca.key -CAcreateserial \
-    -out certs/server.crt -days 365 \
-    -extfile <(printf "subjectAltName=DNS:cinema.local,DNS:localhost,IP:127.0.0.1") 2>/dev/null
-
-  # Объединить для HAProxy
-  cat certs/server.crt certs/server.key > certs/server.pem
-  chmod 600 certs/server.key certs/ca.key
-  echo "!!! Сертификаты сгенерированы"
-fi
-
 # Ждёт, пока команда завершится успешно (не дольше 180 секунд)
 wait_for() {
   local name=$1; shift
@@ -65,8 +51,11 @@ wait_for() {
   echo "!!! $name не стал доступен за 180 секунд"; docker logs --tail 30 "${name%% *}" || true
   exit 1
 }
-# Проверка /health по адресу изнутри контейнера приложения (curl на хосте не нужен)
-app_health() { docker exec "$1" python -c "import urllib.request; urllib.request.urlopen('$2', timeout=2)"; }
+# Проверка /health по HTTPS изнутри контейнера приложения (curl на хосте не нужен).
+# Цепочка проверяется по нашему CA; имя хоста не сверяется (обращаемся по IP внутренней сети).
+app_health() {
+  docker exec "$1" python -c "import ssl,urllib.request as u; c=ssl.create_default_context(cafile='/certs/ca.crt'); c.check_hostname=False; u.urlopen('$2', timeout=2, context=c)"
+}
 
 # ---------- Очистка, сети, том ----------
 for c in cinema_haproxy cinema_booking_app cinema_booking_app_{1..9} cinema_postgres cinema_redis cinema_rabbitmq; do
@@ -157,19 +146,21 @@ for i in $(seq 1 "$REPLICAS"); do
     -e DB_HOST=10.10.3.2 -e REDIS_HOST=10.10.3.3 -e RABBITMQ_HOST=10.10.3.4 \
     -e DB_USER="$DB_USER" -e DB_PASSWORD="$DB_PASSWORD" -e DB_NAME="$DB_NAME" \
     -e RABBITMQ_USER="$RABBITMQ_USER" -e RABBITMQ_PASS="$RABBITMQ_PASS" \
-    -e JWT_SECRET="$JWT_SECRET" \
+    -e ADMIN_USER="$ADMIN_USER" -e ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+    -e TRUSTED_PROXIES=10.10.2.14 \
+    -v "$(pwd)/certs/live:/certs:ro" \
     --restart always \
     cinema_booking_app >/dev/null
   docker network connect --ip "10.10.3.$((4 + i))" cinema_data_net "$name"
 done
 
-# Первая реплика стартует одна и создаёт таблицу movies; остальные запускаются после неё,
-# чтобы одновременные CREATE TABLE не конфликтовали.
+# Первая реплика стартует одна и создаёт таблицы, роли и первого администратора; остальные
+# запускаются после неё (одновременный старт тоже безопасен: схема создаётся под advisory lock).
 docker start cinema_booking_app_1 >/dev/null
-wait_for cinema_booking_app_1 app_health cinema_booking_app_1 http://127.0.0.1:8000/health
+wait_for cinema_booking_app_1 app_health cinema_booking_app_1 https://127.0.0.1:8000/health
 for i in $(seq 2 "$REPLICAS"); do docker start "cinema_booking_app_$i" >/dev/null; done
 for i in $(seq 2 "$REPLICAS"); do
-  wait_for "cinema_booking_app_$i" app_health "cinema_booking_app_$i" http://127.0.0.1:8000/health
+  wait_for "cinema_booking_app_$i" app_health "cinema_booking_app_$i" https://127.0.0.1:8000/health
 done
 
 # ---------- HAProxy (Public Zone) ----------
@@ -182,27 +173,29 @@ TPL=${TPL//__SERVERS__/$SERVERS}
 printf '%s\n' "$TPL" > haproxy/haproxy.generated.cfg
 
 # Проверяем конфиг до запуска: ошибка в нём не должна оставить систему без входа
-docker run --rm \
-  -v "$(pwd)/haproxy/haproxy.generated.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
-  -v "$(pwd)/certs:/usr/local/etc/haproxy/certs:ro" \
+docker run --rm -v "$(pwd)/haproxy/haproxy.generated.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
+  -v "$(pwd)/certs/live:/certs:ro" \
   haproxy:2.8-alpine haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg
 
 docker create \
   --name cinema_haproxy \
   --network cinema_public_net --ip 10.10.1.2 \
-  -p 8000:8000 -p 127.0.0.1:8404:8404 \
-  -v "$(pwd)/certs:/usr/local/etc/haproxy/certs:ro" \
+  -p 8443:8443 -p 127.0.0.1:8404:8404 \
   -v "$(pwd)/haproxy/haproxy.generated.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
+  -v "$(pwd)/certs/live:/certs:ro" \
   --restart always \
   haproxy:2.8-alpine >/dev/null
 docker network connect --ip 10.10.2.14 cinema_internal_net cinema_haproxy
 docker start cinema_haproxy >/dev/null
 
 # Проверка всей цепочки: HAProxy -> реплика -> /health (сначала HAProxy должен признать реплики живыми)
-wait_for cinema_haproxy docker exec cinema_booking_app_1 python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+wait_for cinema_haproxy app_health cinema_booking_app_1 https://10.10.2.14:8443/health
 
 docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
 echo ""
-echo "API:                 https://localhost:8000   (через HAProxy, TLS)"
-echo "Статистика HAProxy:  https://localhost:8404/stats"
-echo "Нагрузочный тест:    ./loadtest.sh 30 50 мой_сценарий"
+echo "API (только HTTPS):  https://localhost:8443   (через HAProxy; открытого HTTP-порта нет)"
+echo "  пример:            curl --cacert certs/live/ca.crt https://localhost:8443/health"
+echo "  вход:              curl --cacert certs/live/ca.crt -X POST https://localhost:8443/auth/login -H 'Content-Type: application/json' -d '{\"username\":\"$ADMIN_USER\",\"password\":\"...\"}'"
+echo "Статистика HAProxy:  https://localhost:8404/stats   (curl --cacert certs/live/ca.crt)"
+echo "Проверка защиты:     ./test_security.sh      Нагрузочный тест: ./loadtest.sh 30 50 мой_сценарий"
+echo "Сертификаты:         ./certs/pki.sh status   Замена/отзыв: ./rotate_certs.sh (см. docs/tls.md)"
