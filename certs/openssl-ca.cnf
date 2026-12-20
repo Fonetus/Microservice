@@ -1,0 +1,34 @@
+# Конфигурация учебного удостоверяющего центра (CA) для `openssl ca`. Используется certs/pki.sh.
+[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir               = ./certs/ca
+database          = $dir/index.txt
+new_certs_dir     = $dir/newcerts
+serial            = $dir/serial
+crlnumber         = $dir/crlnumber
+private_key       = $dir/ca.key
+certificate       = $dir/ca.crt
+default_md        = sha256
+unique_subject    = no
+policy            = policy_any
+copy_extensions   = none
+
+[ policy_any ]
+commonName        = supplied
+
+[ v3_ca ]
+basicConstraints  = critical, CA:TRUE, pathlen:0
+keyUsage          = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+
+# Расширения листового сертификата; SAN подставляется из переменной окружения SAN (pki.sh)
+[ v3_leaf ]
+basicConstraints  = critical, CA:FALSE
+keyUsage          = critical, digitalSignature, keyEncipherment
+extendedKeyUsage  = serverAuth
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid,issuer
+subjectAltName    = ${ENV::SAN}
