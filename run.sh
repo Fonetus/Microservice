@@ -183,7 +183,7 @@ printf '%s\n' "$TPL" > haproxy/haproxy.generated.cfg
 # Проверяем конфиг до запуска: ошибка в нём не должна оставить систему без входа
 docker run --rm \
   -v "$(pwd)/haproxy/haproxy.generated.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
-  - v "$(pwd)/certs:/usr/local/etc/haproxy/certs:ro" \
+  -v "$(pwd)/certs:/usr/local/etc/haproxy/certs:ro" \
   haproxy:2.8-alpine haproxy -c -f /usr/local/etc/haproxy/haproxy.cfg
 
 docker create \
@@ -198,7 +198,7 @@ docker network connect --ip 10.10.2.14 cinema_internal_net cinema_haproxy
 docker start cinema_haproxy >/dev/null
 
 # Проверка всей цепочки: HAProxy -> реплика -> /health (сначала HAProxy должен признать реплики живыми)
-wait_for cinema_haproxy app_health cinema_booking_app_1 http://10.10.2.14:8000/health
+wait_for cinema_haproxy docker exec cinema_booking_app_1 python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
 
 docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
 echo ""
