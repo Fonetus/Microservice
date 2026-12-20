@@ -6,3 +6,4 @@
 Dockerfile text eol=lf
 .env text eol=lf
 haproxy/*.tpl text eol=lf
+*.cnf text eol=lf
