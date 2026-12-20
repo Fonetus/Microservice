@@ -12,6 +12,13 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from typing import List, Optional
 
+import bcrypt
+import jwt
+import datetime
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.middleware.base import BaseHTTPMiddleware
+import ipaddress
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -35,11 +42,95 @@ EXCHANGE_NAME = "cinema_events"
 QUEUE_NAME = "movie_events"
 ROUTING_KEY = "movie.created"
 
+# RBAC
+SECRET_KEY = os.environ.get("JWT_SECRET", "change-me-in-production")
+security = HTTPBearer()
+
+ROLES = {
+    "admin":  {"create", "read", "update", "delete", "manage_users"},
+    "editor": {"create", "read", "update"},
+    "viewer": {"read"},
+}
+
+# ACL
+ALLOWED_IPS = os.environ.get("ACL_ALLOWED_IPS", "").split(",")
+BLOCKED_IPS = os.environ.get("ACL_BLOCKED_IPS", "").split(",")
+
 db_pool: Optional[asyncpg.Pool] = None
 redis_client: Optional[redis.Redis] = None
 rabbit_connection = None
 rabbit_channel = None
 rabbit_exchange = None
+
+
+# RBAC функции
+def hash_password(pw: str) -> str:
+    return bcrypt.hashpw(pw.encode(), bcrypt.gensalt()).decode()
+
+
+def verify_password(pw: str, hashed: str) -> bool:
+    return bcrypt.checkpw(pw.encode(), hashed.encode())
+
+
+def create_token(user_id: int, role: str) -> str:
+    payload = {
+        "sub": user_id,
+        "role": role,
+        "exp": datetime.datetime.utcnow() + datetime.timedelta(hours=24),
+    }
+    return jwt.encode(payload, SECRET_KEY, algorithm="HS256")
+
+
+async def get_current_user(
+        creds: HTTPAuthorizationCredentials = Depends(security),
+) -> dict:
+    try:
+        payload = jwt.decode(creds.credentials, SECRET_KEY, algorithms=["HS256"])
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    row = await db_pool.fetchrow(
+        "SELECT id, username, role FROM users WHERE id = $1", payload["sub"]
+    )
+    if not row:
+        raise HTTPException(status_code=401, detail="User not found")
+    return dict(row)
+
+
+def require_permission(*permissions: str):
+    async def checker(user: dict = Depends(get_current_user)):
+        user_perms = ROLES.get(user["role"], set())
+        if not user_perms.intersection(permissions):
+            raise HTTPException(status_code=403, detail=f"Need one of: {permissions}")
+        return user
+
+    return checker
+
+
+# ACL функция
+def ip_in_list(ip_str: str, cidrs: list[str]) -> bool:
+    if not cidrs or cidrs == [""]:
+        return False
+    addr = ipaddress.ip_address(ip_str)
+    return any(
+        addr in ipaddress.ip_network(c.strip(), strict=False)
+        for c in cidrs if c.strip()
+    )
+
+
+class ACLMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        client_ip = request.client.host
+        xff = request.headers.get("X-Forwarded-For")
+        if xff:
+            client_ip = xff.split(",")[0].strip()
+
+        if ip_in_list(client_ip, BLOCKED_IPS):
+            return JSONResponse(status_code=403, content={"detail": "IP blocked"})
+        if ALLOWED_IPS and ALLOWED_IPS != [""] and not ip_in_list(client_ip, ALLOWED_IPS):
+            return JSONResponse(status_code=403, content={"detail": "IP not allowed"})
+
+        return await call_next(request)
 
 class MovieCreate(BaseModel):
     title: str
@@ -71,6 +162,17 @@ async def lifespan(app: FastAPI):
     """)
     logger.info("!!! PostgreSQL connected")
 
+    await db_pool.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'viewer',
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        )
+    """)
+    logger.info("!!! Users table ready")
+
     # Redis
     redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
     await redis_client.ping()
@@ -101,6 +203,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Cinema Booking Service", lifespan=lifespan)
 
+app.add_middleware(ACLMiddleware)
+
 # Имя реплики (hostname контейнера). Добавляется в каждый ответ: по заголовку X-Served-By
 # видно, какая реплика обработала запрос (нагрузочный тест строит по нему распределение).
 SERVED_BY = socket.gethostname()
@@ -115,7 +219,10 @@ async def add_served_by_header(request: Request, call_next):
 
 # ---------- СЦЕНАРИЙ 1: ЗАПИСЬ ----------
 @app.post("/movies", response_model=Movie, status_code=201)
-async def create_movie(movie: MovieCreate):
+async def create_movie(
+        movie: MovieCreate,
+        user=Depends(require_permission("create"))
+):
     """
     Запись в БД → инвалидация кэша → публикация события в брокер
     """
@@ -147,7 +254,10 @@ async def create_movie(movie: MovieCreate):
 
 # ---------- СЦЕНАРИЙ 2: ЧТЕНИЕ (Cache-Aside) ----------
 @app.get("/movies/{movie_id}", response_model=Movie)
-async def get_movie(movie_id: int):
+async def get_movie(
+        movie_id: int,
+        user=Depends(require_permission("read"))
+):
     """
     Сначала кэш → если MISS, то БД → запись в кэш
     """
@@ -196,3 +306,33 @@ async def consume_messages(queue):
             async with message.process():
                 event = json.loads(message.body.decode())
                 logger.info(f" CONSUMER RECEIVED EVENT: {event}")
+
+# RBAC эндпоинты
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class UserCreate(BaseModel):
+    username: str
+    password: str
+    role: str = "viewer"
+
+@app.post("/auth/login")
+async def login(req: LoginRequest):
+    row = await db_pool.fetchrow(
+        "SELECT id, username, password_hash, role FROM users WHERE username = $1",
+        req.username
+    )
+    if not row or not verify_password(req.password, row["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    token = create_token(row["id"], row["role"])
+    return {"access_token": token, "role": row["role"]}
+
+@app.post("/users", status_code=201)
+async def create_user(req: UserCreate, user=Depends(require_permission("manage_users"))):
+    password_hash = hash_password(req.password)
+    row = await db_pool.fetchrow(
+        "INSERT INTO users (username, password_hash, role) VALUES ($1, $2, $3) RETURNING id, username, role",
+        req.username, password_hash, req.role
+    )
+    return dict(row)
