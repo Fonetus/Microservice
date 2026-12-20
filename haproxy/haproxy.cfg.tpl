@@ -22,8 +22,7 @@ defaults
 
 # Единая точка входа (Public Zone): клиенты обращаются только сюда
 frontend fe_booking
-    bind *:8000 ssl crt /usr/local/etc/haproxy/certs/server.pem \
-        alpn h2,http/1.1
+    bind *:8000 ssl crt /usr/local/etc/haproxy/certs/server.pem alpn h2,http/1.1
     http-request set-header X-Forwarded-Proto https
     default_backend be_booking
 
