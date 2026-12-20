@@ -102,7 +102,8 @@ check_tcp_intruder cinema_data_net 10.10.3.14 "10.10.3.4" "5672" "DENIED"
 echo ""
 echo "5. Public Zone: only HAProxy is reachable, replicas and storages are not..."
 echo "---------------------------------------------------------------"
-check_tcp_intruder cinema_public_net 10.10.1.9 "10.10.1.2" "8000" "ALLOWED"   # вход через HAProxy
+check_tcp_intruder cinema_public_net 10.10.1.9 "10.10.1.2" "8443" "ALLOWED"   # вход через HAProxy (только HTTPS)
+check_tcp_intruder cinema_public_net 10.10.1.9 "10.10.1.2" "8000" "DENIED"    # открытого HTTP-порта нет
 for app in $APPS; do
     check_tcp_intruder cinema_public_net 10.10.1.9 "$(net_ip "$app" cinema_internal_net)" "8000" "DENIED"
 done
@@ -116,8 +117,9 @@ check_host 5432 "DENIED"
 check_host 6379 "DENIED"
 check_host 5672 "DENIED"
 check_host 15672 "ALLOWED"   # консоль RabbitMQ, только для разработки (127.0.0.1)
-check_host 8000 "ALLOWED"    # API через HAProxy
-check_host 8404 "ALLOWED"    # статистика HAProxy (127.0.0.1)
+check_host 8443 "ALLOWED"    # API через HAProxy, только HTTPS
+check_host 8000 "DENIED"     # открытого HTTP нет
+check_host 8404 "ALLOWED"    # статистика HAProxy (127.0.0.1, тоже HTTPS)
 
 echo ""
 echo "7. Showing FireWall rules inside containers..."
