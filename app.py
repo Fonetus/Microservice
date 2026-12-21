@@ -52,7 +52,7 @@ ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]            # пароль первого администратора (bootstrap)
 TOKEN_TTL = int(os.environ.get("TOKEN_TTL", "3600"))     # срок жизни токена доступа, секунд
 LOGIN_MAX_FAILS = int(os.environ.get("LOGIN_MAX_FAILS", "5"))
-LOGIN_FAIL_WINDOW = int(os.environ.get("LOGIN_FAIL_WINDOW", "900"))
+LOGIN_FAIL_WINDOW = int(os.environ.get("LOGIN_FAIL_WINDOW", "60"))
 ACL_CACHE_TTL = float(os.environ.get("ACL_CACHE_TTL", "3"))  # как часто реплика перечитывает ACL из БД
 # Прокси, которым верим в заголовке X-Forwarded-For (HAProxy во внутренней зоне).
 TRUSTED_PROXIES = [ipaddress.ip_network(x.strip(), strict=False)
