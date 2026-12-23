@@ -93,3 +93,15 @@ MTBF = (Uptime × MTTR) / (1 - Uptime) = (0.999 × 1) / 0.001 = 999 часов
 **Решение:** watchdog-скрипт (`watchdog.sh`), который мониторит состояние контейнеров и автоматически перезапускает их при падении.
 
 В production-среде (нативный Linux) штатный механизм Docker работает без дополнительных инструментов.
+
+## 6. Как измеряются SLI и пороги
+
+С появлением мониторинга показатели из разделов 1 и 3 считаются автоматически (`docs/monitoring.md`):
+
+| Показатель | Метрика / правило |
+|------------|-------------------|
+| Доступность | `up`, `haproxy_server_status` -> тревоги `TargetDown`, `AppReplicaDown` |
+| Error rate 5xx | `cinema_http_requests_total{status=~"5.."}` -> `HttpServerErrors` (> 5%) |
+| p95 GET /movies/{id} < 100 мс | `cinema_http_request_duration_seconds` -> `SlowMovieReads` |
+| Диск > 85%, Redis > 80%, очередь RabbitMQ | `HostDiskAlmostFull`, `RedisMemoryHigh`, `RabbitQueueBacklog` |
+| Сбой компонента (для MTTR важно узнать сразу) | АЛЕРТ Kibana по журналам (`docs/siem.md`) |

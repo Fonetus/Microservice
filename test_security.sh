@@ -4,7 +4,7 @@
 #   10.10.1.8 - "рабочее место администратора", 10.10.1.9 - "посторонний клиент", которого ACL будет отсекать.
 # Код возврата = число проваленных проверок.
 cd "$(dirname "$0")"
-BASE=https://10.10.1.2:8443
+BASE=https://10.10.1.3:8443   # ДЗ 8: публичный вход через WAF
 FAILED=0
 
 docker network inspect cinema_public_net >/dev/null 2>&1 || { echo "Система не запущена: сначала ./run.sh"; exit 1; }
@@ -83,7 +83,9 @@ except Exception:
 r=$(docker run --rm --network cinema_public_net --ip 10.10.1.9 --entrypoint python cinema_booking_app -c "$PY_CHECK" 10.10.1.2 8000)
 expect "HAProxy:8000 (старый открытый порт) закрыт" CLOSED "$r"
 r=$(docker run --rm --network cinema_public_net --ip 10.10.1.9 --entrypoint python cinema_booking_app -c "$PY_CHECK" 10.10.1.2 8443)
-expect "HAProxy:8443 (HTTPS) доступен" OPEN "$r"
+expect "HAProxy:8443 из Public Zone закрыт (вход только через WAF)" CLOSED "$r"
+r=$(docker run --rm --network cinema_public_net --ip 10.10.1.9 --entrypoint python cinema_booking_app -c "$PY_CHECK" 10.10.1.3 8443)
+expect "WAF:8443 (HTTPS) доступен" OPEN "$r"
 if timeout 2 bash -c "echo > /dev/tcp/127.0.0.1/8000" 2>/dev/null; then r=OPEN; else r=CLOSED; fi
 expect "хост 127.0.0.1:8000 закрыт" CLOSED "$r"
 

@@ -5,7 +5,7 @@
 #   ./rotate_certs.sh compromised edge|app    сертификат/ключ скомпрометирован: замена + отзыв старого
 #   ./rotate_certs.sh crl                     перевыпустить CRL (раз в год, срок жизни CRL - 365 дней) и применить
 #
-# edge: HAProxy перечитывает сертификат по сигналу HUP, без обрыва текущих соединений.
+# edge: WAF (публичный вход) и HAProxy перечитывают сертификат по HUP, без обрыва соединений.
 # app:  реплики перезапускаются по одной; пока одна перезапускается, остальные обслуживают запросы.
 #       При REPLICAS=1 будет короткий простой.
 cd "$(dirname "$0")"
@@ -16,13 +16,14 @@ app_ready() {
 }
 
 apply_edge() {
-  echo ">>> HAProxy: перечитываем сертификат входа и CRL (HUP)"
+  echo ">>> WAF и HAProxy: перечитываем сертификат входа и CRL (HUP)"
+  docker kill -s HUP cinema_waf >/dev/null
   docker kill -s HUP cinema_haproxy >/dev/null
   sleep 2
   if command -v openssl >/dev/null; then
     served=$(echo | openssl s_client -connect 127.0.0.1:8443 -servername cinema.local 2>/dev/null | openssl x509 -noout -serial | cut -d= -f2)
     mine=$(openssl x509 -in certs/live/edge.crt -noout -serial | cut -d= -f2)
-    [ "$served" == "$mine" ] && echo "    HAProxy отдаёт новый сертификат (№ $served)" || { echo "!!! HAProxy всё ещё отдаёт сертификат № $served, а выпущен № $mine"; exit 1; }
+    [ "$served" == "$mine" ] && echo "    WAF отдаёт новый сертификат (№ $served)" || { echo "!!! WAF всё ещё отдаёт сертификат № $served, а выпущен № $mine"; exit 1; }
   fi
 }
 
@@ -37,7 +38,7 @@ apply_app() {
   done
 }
 
-apply_crl() { echo ">>> HAProxy: применяем обновлённый CRL"; docker kill -s HUP cinema_haproxy >/dev/null; }
+apply_crl() { echo ">>> WAF и HAProxy: применяем обновлённый CRL"; docker kill -s HUP cinema_waf >/dev/null; docker kill -s HUP cinema_haproxy >/dev/null; }
 
 rotate() {   # rotate edge|app [revoke_old]
   local n=$1 old

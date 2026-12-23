@@ -19,9 +19,45 @@ import redis.asyncio as redis
 from aio_pika import connect_robust, Message
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
 from pydantic import BaseModel, Field
 
-logging.basicConfig(level=logging.INFO)
+# =====================================================================
+#  Журналы: одна JSON-строка на событие (мониторинг ИБ)
+# =====================================================================
+# Filebeat забирает stdout контейнера и разбирает JSON в поле app.* в Elasticsearch,
+# поэтому правила Kibana могут искать по точным полям (app.logger, app.level, app.event),
+# а не по тексту. Сообщения журнала безопасности имеют вид "событие ключ=значение ...":
+# первое слово попадает в app.event, пары ключ=значение - в app.kv.
+SERVICE_NAME = "cinema-booking"
+
+# Логирование и ИБ журналы
+class JsonLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        msg = record.getMessage()
+        doc = {
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S") + f".{int(record.msecs):03d}Z",
+            "level": record.levelname,
+            "logger": record.name,
+            "service": SERVICE_NAME,
+            "instance": socket.gethostname(),
+            "msg": msg,
+        }
+        if record.name == "security" and msg:
+            parts = msg.split()
+            doc["event"] = parts[0]
+            kv = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
+            if kv:
+                doc["kv"] = kv
+        if record.exc_info:
+            doc["exception"] = self.formatException(record.exc_info)
+        return json.dumps(doc, ensure_ascii=False)
+
+
+JsonLogFormatter.converter = time.gmtime   # время в UTC, как и @timestamp в Elasticsearch
+_log_handler = logging.StreamHandler()
+_log_handler.setFormatter(JsonLogFormatter())
+logging.basicConfig(level=logging.INFO, handlers=[_log_handler], force=True)
 logger = logging.getLogger(__name__)
 # Журнал событий безопасности (входы, отказы, административные действия, ACL).
 # Пароли и токены в него не пишутся никогда.
@@ -30,16 +66,19 @@ seclog = logging.getLogger("security")
 # Настройки читаются из переменных окружения (их передаёт run.sh из файла .env).
 # Адреса по умолчанию соответствуют схеме зон из firewall_rules.md.
 # Секреты значений по умолчанию не имеют: без них приложение не запустится.
+# Подключение к PostgreSQL
 DB_HOST = os.environ.get("DB_HOST", "10.10.3.2")
 DB_PORT = int(os.environ.get("DB_PORT", "5432"))
 DB_USER = os.environ.get("DB_USER", "cinema_user")
 DB_PASSWORD = os.environ["DB_PASSWORD"]
 DB_NAME = os.environ.get("DB_NAME", "cinema_db")
 
+# Подключение к Redis
 REDIS_HOST = os.environ.get("REDIS_HOST", "10.10.3.3")
 REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
 CACHE_TTL = int(os.environ.get("CACHE_TTL", "300"))
 
+# Подключение к RabbitMQ
 RABBITMQ_HOST = os.environ.get("RABBITMQ_HOST", "10.10.3.4")
 RABBITMQ_USER = os.environ.get("RABBITMQ_USER", "admin")
 RABBITMQ_PASS = os.environ["RABBITMQ_PASS"]
@@ -48,6 +87,7 @@ QUEUE_NAME = "movie_events"
 ROUTING_KEY = "movie.created"
 
 # --- Безопасность (ДЗ 7) ---
+# Безопасность и RBAC
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]            # пароль первого администратора (bootstrap)
 TOKEN_TTL = int(os.environ.get("TOKEN_TTL", "3600"))     # срок жизни токена доступа, секунд
@@ -57,6 +97,13 @@ ACL_CACHE_TTL = float(os.environ.get("ACL_CACHE_TTL", "3"))  # как часто
 # Прокси, которым верим в заголовке X-Forwarded-For (HAProxy во внутренней зоне).
 TRUSTED_PROXIES = [ipaddress.ip_network(x.strip(), strict=False)
                    for x in os.environ.get("TRUSTED_PROXIES", "10.10.2.14").split(",") if x.strip()]
+
+# --- ДЗ 9: метрики приложения ---
+# prometheus_client поднимает свой HTTP-сервер в отдельном потоке на внутреннем
+# порту. Метрики НЕ ходят через WAF/HAProxy: порт доступен только в Internal Zone.
+# Метрики Prometheus
+METRICS_PORT = int(os.environ.get("METRICS_PORT", "8001"))
+APP_VERSION = "1.0"
 
 db_pool: Optional[asyncpg.Pool] = None
 redis_client: Optional[redis.Redis] = None
@@ -68,6 +115,7 @@ rabbit_exchange = None
 #  RBAC: каталог прав и встроенные роли
 # =====================================================================
 # Право = «ресурс:действие». Роль = набор прав. Пользователю назначается ровно одна роль.
+# Словарь допустимых прав
 PERMISSIONS = {
     "movies:read":  "просмотр фильмов",
     "movies:write": "создание фильмов",
@@ -78,6 +126,7 @@ PERMISSIONS = {
     "acl:manage":   "изменение ACL",
 }
 # Принцип наименьших привилегий: у каждой роли только то, что нужно для работы.
+# Встроенные роли
 BUILTIN_ROLES = {
     "admin":   sorted(PERMISSIONS),
     "manager": ["movies:read", "movies:write"],
@@ -91,10 +140,11 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,64}$")
 
 
 # ---------- Пароли: scrypt из стандартной библиотеки (соль + параметры хранятся в хэше) ----------
+# Кодирует байты в Base64-строку
 def _b64(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
-
+# Создает хэш пароля через hashlib.scrypt
 def hash_password(password: str) -> str:
     n, r, p = 2 ** 14, 8, 1
     salt = os.urandom(16)
@@ -156,7 +206,7 @@ class AclRuleCreate(BaseModel):
     cidr: str = Field(max_length=64)
     comment: Optional[str] = Field(default=None, max_length=200)
 
-
+# Dataclass, описывающий аутентифицированного пользователя
 @dataclass
 class Principal:
     uid: int
@@ -198,7 +248,7 @@ CREATE TABLE IF NOT EXISTS acl_rules (
 );
 """
 
-
+# асинхронная функция инициализации БД
 async def init_schema():
     """Создаёт таблицы, встроенные роли и первого администратора.
     Под advisory lock: реплики стартуют одновременно, и без блокировки их DDL конфликтовали бы."""
@@ -221,7 +271,7 @@ async def init_schema():
         finally:
             await conn.execute("SELECT pg_advisory_unlock(727001)")
 
-
+# Асинхронный context manager жизненного цикла приложения. Выполняется при старте и остановке
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global db_pool, redis_client, rabbit_connection, rabbit_channel, rabbit_exchange
@@ -255,6 +305,12 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(consume_messages(queue))
     logger.info("!!! RabbitMQ connected, consumer started")
 
+    # ДЗ 9: отдельный HTTP-сервер метрик. Он слушает только внутреннюю сеть,
+    # поэтому Prometheus забирает метрики напрямую с реплики, минуя WAF и его лимит.
+    APP_INFO.labels(version=APP_VERSION, instance=SERVED_BY).set(1)
+    start_http_server(METRICS_PORT, addr="0.0.0.0")
+    logger.info("!!! Prometheus metrics: http://0.0.0.0:%d/metrics", METRICS_PORT)
+
     yield
 
     # Завершение
@@ -270,6 +326,50 @@ app = FastAPI(title="Cinema Booking Service", lifespan=lifespan)
 # видно, какая реплика обработала запрос (нагрузочный тест строит по нему распределение).
 SERVED_BY = socket.gethostname()
 
+# =====================================================================
+#  ДЗ 9: метрики собственного приложения
+# =====================================================================
+# Имя метрики заканчивается на _total у Counter — prometheus_client сделает это сам.
+APP_INFO = Gauge("cinema_app_info", "Application info (always 1)", ["version", "instance"])
+HTTP_REQUESTS = Counter("cinema_http_requests_total", "HTTP requests",
+                        ["method", "endpoint", "status"])
+HTTP_DURATION = Histogram("cinema_http_request_duration_seconds", "HTTP request latency",
+                          ["method", "endpoint"],
+                          buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5))
+HTTP_IN_FLIGHT = Gauge("cinema_http_requests_in_flight", "Requests currently being processed")
+LOGIN_ATTEMPTS = Counter("cinema_login_attempts_total", "Login attempts by result", ["result"])
+AUTH_DENIED = Counter("cinema_auth_denied_total", "Authentication/authorization denials", ["reason"])
+ACL_DENIED = Counter("cinema_acl_denied_total", "ACL denials by reason", ["reason"])
+ACL_RULES = Gauge("cinema_acl_rules", "Number of ACL rules loaded by this replica")
+MOVIES_CREATED = Counter("cinema_movies_created_total", "Movies created")
+CACHE_ACCESS = Counter("cinema_cache_accesses_total", "Cache lookups by result", ["result"])
+CACHE_INVALIDATIONS = Counter("cinema_cache_invalidations_total", "Cache keys invalidated")
+EVENTS_PUBLISHED = Counter("cinema_events_published_total", "Events published to RabbitMQ")
+# Добавлено к ДЗ 9 (мониторинг): потребитель очереди, пул соединений с БД, события ИБ
+EVENTS_CONSUMED = Counter("cinema_events_consumed_total", "Events consumed from RabbitMQ", ["result"])
+DB_POOL_SIZE = Gauge("cinema_db_pool_connections", "Open connections in the PostgreSQL pool")
+DB_POOL_IDLE = Gauge("cinema_db_pool_idle_connections", "Idle connections in the PostgreSQL pool")
+DB_POOL_SIZE.set_function(lambda: db_pool.get_size() if db_pool else 0)
+DB_POOL_IDLE.set_function(lambda: db_pool.get_idle_size() if db_pool else 0)
+SECURITY_EVENTS = Counter("cinema_security_events_total",
+                          "Security journal events by type (login_failed, acl_denied, ...)",
+                          ["event", "level"])
+
+# Logging handler, подключенный к seclog
+class SecurityEventMetrics(logging.Handler):
+    """Каждая запись журнала безопасности увеличивает cinema_security_events_total.
+    Число значений метки event ограничено: это имена событий из кода, а не данные пользователя."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+            SECURITY_EVENTS.labels(msg.split()[0] if msg else "unknown", record.levelname).inc()
+        except Exception:
+            pass
+
+
+seclog.addHandler(SecurityEventMetrics())
+
 
 # =====================================================================
 #  ACL: кому вообще разрешено обращаться к приложению (по IP-адресу клиента)
@@ -283,7 +383,7 @@ _acl_rules: list = []           # [(action, ip_network, id)]
 _acl_loaded_at = 0.0
 _acl_lock = asyncio.Lock()
 
-
+# Обновляет локальный кэш ACL из таблицы acl_rules
 async def acl_refresh(force: bool = False):
     global _acl_rules, _acl_loaded_at
     if not force and time.monotonic() - _acl_loaded_at < ACL_CACHE_TTL:
@@ -294,12 +394,13 @@ async def acl_refresh(force: bool = False):
         try:
             rows = await db_pool.fetch("SELECT id, action, cidr FROM acl_rules")
             _acl_rules = [(r["action"], ipaddress.ip_network(r["cidr"], strict=False), r["id"]) for r in rows]
+            ACL_RULES.set(len(_acl_rules))
         except Exception:
             # БД недоступна: работаем по последней известной копии, а не открываем доступ всем
             logger.exception("ACL refresh failed, using stale rules")
         _acl_loaded_at = time.monotonic()
 
-
+# Принимает IP и список правил. Возвращает None, если доступ разрешён, или строку-причину отказа
 def acl_decision(ip, rules) -> Optional[str]:
     """None - доступ разрешён, иначе причина отказа."""
     if any(a == "deny" and ip in net for a, net, _ in rules):
@@ -309,7 +410,7 @@ def acl_decision(ip, rules) -> Optional[str]:
         return "not-in-allow-list"
     return None
 
-
+# Определяет реальный IP клиента
 def client_ip(request: Request):
     """IP клиента. X-Forwarded-For принимается только от доверенного прокси (HAProxy):
     иначе любой клиент мог бы подставить чужой адрес."""
@@ -326,7 +427,7 @@ def client_ip(request: Request):
                     return ip
     return peer
 
-
+# HTTP middleware проверки ACL
 @app.middleware("http")
 async def acl_middleware(request: Request, call_next):
     # /health открыт: его опрашивают HAProxy и Docker, наружу он ничего не раскрывает
@@ -335,6 +436,7 @@ async def acl_middleware(request: Request, call_next):
         ip = client_ip(request)
         reason = acl_decision(ip, _acl_rules)
         if reason:
+            ACL_DENIED.labels(reason=reason).inc()
             seclog.warning("acl_denied ip=%s reason=%s method=%s path=%s", ip, reason, request.method, request.url.path)
             return JSONResponse({"detail": "Access from this IP address is not allowed"}, status_code=403)
     return await call_next(request)
@@ -348,16 +450,42 @@ async def add_served_by_header(request: Request, call_next):
     return response
 
 
+# ДЗ 9: самый внешний middleware — считает все запросы, включая отказы ACL/RBAC.
+# Метка endpoint берётся из шаблона маршрута (/movies/{movie_id}), а не из URL,
+# иначе cardinality взорвётся из-за идентификаторов.
+# Возвращает шаблон маршрута из request.scope["route"].path. Если маршрут не найден, возвращает `"unmatched"`
+def _metric_endpoint(request: Request) -> str:
+    route = request.scope.get("route")
+    return getattr(route, "path", None) or "unmatched"
+
+# Самый внешний middleware, собирает HTTP-метрики
+@app.middleware("http")
+async def metrics_middleware(request: Request, call_next):
+    started = time.perf_counter()
+    HTTP_IN_FLIGHT.inc()
+    status = "500"
+    try:
+        response = await call_next(request)
+        status = str(response.status_code)
+        return response
+    finally:
+        HTTP_IN_FLIGHT.dec()
+        endpoint = _metric_endpoint(request)
+        HTTP_REQUESTS.labels(request.method, endpoint, status).inc()
+        HTTP_DURATION.labels(request.method, endpoint).observe(time.perf_counter() - started)
+
+
 # =====================================================================
 #  Аутентификация (токены в Redis) и авторизация (RBAC)
 # =====================================================================
 # Токен - случайная строка; в Redis лежит только её SHA-256 и данные пользователя на время жизни токена.
 # Токены общие для всех реплик (Redis общий) и отзываются мгновенно: при смене роли, блокировке
 # или смене пароля все токены пользователя удаляются (множество usess:<uid>).
+# возвращает ключ Redis
 def _token_key(token: str) -> str:
     return "sess:" + hashlib.sha256(token.encode()).hexdigest()
 
-
+# создает сессию после успешного логина
 async def create_session(user) -> str:
     token = secrets.token_urlsafe(32)
     key = _token_key(token)
@@ -370,14 +498,14 @@ async def create_session(user) -> str:
     await pipe.execute()
     return token
 
-
+# получает все ключи из usess:<uid>, удаляет их и само множество
 async def revoke_user_sessions(uid: int):
     keys = await redis_client.smembers(f"usess:{uid}")
     if keys:
         await redis_client.delete(*keys)
     await redis_client.delete(f"usess:{uid}")
 
-
+# извлекает из заголовка Authorization схему Bearer и токен
 async def authenticate(request: Request) -> Principal:
     auth = request.headers.get("authorization", "")
     scheme, _, token = auth.partition(" ")
@@ -386,19 +514,21 @@ async def authenticate(request: Request) -> Principal:
                             headers={"WWW-Authenticate": "Bearer"})
     raw = await redis_client.get(_token_key(token.strip()))
     if not raw:
+        AUTH_DENIED.labels(reason="invalid_token").inc()
         seclog.warning("invalid_token ip=%s path=%s", client_ip(request), request.url.path)
         raise HTTPException(status_code=401, detail="Invalid or expired token",
                             headers={"WWW-Authenticate": "Bearer"})
     d = json.loads(raw)
     return Principal(d["uid"], d["username"], d["role"], frozenset(d["perms"]))
 
-
+# фабрика FastAPI-зависимостей
 def require(*needed: str):
     """Зависимость FastAPI: пускает только пользователя со всеми перечисленными правами."""
     async def dep(request: Request) -> Principal:
         principal = await authenticate(request)
         missing = [p for p in needed if p not in principal.permissions]
         if missing:
+            AUTH_DENIED.labels(reason="insufficient_permissions").inc()
             seclog.warning("forbidden user=%s role=%s ip=%s need=%s path=%s",
                            principal.username, principal.role, client_ip(request), ",".join(needed), request.url.path)
             raise HTTPException(status_code=403, detail="Insufficient permissions")
@@ -413,6 +543,7 @@ async def login(body: LoginRequest, request: Request):
     fail_key = f"loginfail:{body.username.lower()}:{ip}"
     fails = int(await redis_client.get(fail_key) or 0)
     if fails >= LOGIN_MAX_FAILS:
+        LOGIN_ATTEMPTS.labels(result="blocked").inc()
         seclog.warning("login_blocked username=%s ip=%s", body.username, ip)
         raise HTTPException(status_code=429, detail="Too many failed attempts, try again later",
                             headers={"Retry-After": str(LOGIN_FAIL_WINDOW)})
@@ -421,6 +552,7 @@ async def login(body: LoginRequest, request: Request):
     # Хэш считается всегда (в отдельном потоке): и для неизвестного логина, и для заблокированного
     ok = await asyncio.to_thread(verify_password, body.password, user["password_hash"] if user else DUMMY_HASH)
     if not (user and ok and user["is_active"]):
+        LOGIN_ATTEMPTS.labels(result="failure").inc()
         pipe = redis_client.pipeline()
         pipe.incr(fail_key)
         pipe.expire(fail_key, LOGIN_FAIL_WINDOW)
@@ -429,6 +561,7 @@ async def login(body: LoginRequest, request: Request):
         raise HTTPException(status_code=401, detail="Invalid credentials")
     await redis_client.delete(fail_key)
     token = await create_session(user)
+    LOGIN_ATTEMPTS.labels(result="success").inc()
     seclog.info("login_ok username=%s role=%s ip=%s", user["username"], user["role"], ip)
     return {"access_token": token, "token_type": "bearer", "expires_in": TOKEN_TTL}
 
@@ -449,10 +582,11 @@ async def me(request: Request, principal: Principal = Depends(require())):
 
 
 # ---------- Пользователи ----------
+# валидация роли при создании/обновлении пользователя
 async def _role_exists(name: str) -> bool:
     return bool(await db_pool.fetchval("SELECT 1 FROM roles WHERE name = $1", name))
 
-
+# преобразует строку БД в словарь, чтобы не отдавать password_hash наружу
 def _user_out(r) -> dict:
     return {"id": r["id"], "username": r["username"], "role": r["role"], "is_active": r["is_active"]}
 
@@ -471,7 +605,7 @@ async def create_user(body: UserCreate, request: Request, who: Principal = Depen
     seclog.info("user_created by=%s username=%s role=%s ip=%s", who.username, body.username, body.role, client_ip(request))
     return _user_out(row)
 
-
+# список пользователей, отсортированный по id
 @app.get("/users")
 async def list_users(_: Principal = Depends(require("users:read"))):
     rows = await db_pool.fetch("SELECT id, username, role, is_active FROM users ORDER BY id")
@@ -517,11 +651,12 @@ async def delete_user(user_id: int, request: Request, who: Principal = Depends(r
 
 
 # ---------- Роли и права ----------
+# возвращает словарь разрешений
 @app.get("/permissions")
 async def list_permissions(_: Principal = Depends(require("users:read"))):
     return PERMISSIONS
 
-
+# возвращает роли из БД с правами и признаком builtin
 @app.get("/roles")
 async def list_roles(_: Principal = Depends(require("users:read"))):
     rows = await db_pool.fetch("SELECT name, permissions, builtin FROM roles ORDER BY builtin DESC, name")
@@ -562,11 +697,12 @@ async def delete_role(name: str, request: Request, who: Principal = Depends(requ
 
 
 # ---------- Управление ACL ----------
+# преобразует строку ACL в словарь
 def _acl_out(r) -> dict:
     return {"id": r["id"], "action": r["action"], "cidr": r["cidr"], "comment": r["comment"],
             "created_by": r["created_by"]}
 
-
+# возвращает your_ip и список правил
 @app.get("/acl")
 async def list_acl(request: Request, _: Principal = Depends(require("acl:read"))):
     rows = await db_pool.fetch("SELECT id, action, cidr, comment, created_by FROM acl_rules ORDER BY id")
@@ -624,11 +760,13 @@ async def create_movie(movie: MovieCreate, _: Principal = Depends(require("movie
         movie.title, movie.genre, movie.duration_minutes
     )
     movie_id = row["id"]
+    MOVIES_CREATED.inc()
     logger.info(f" Movie {movie_id} written to DB")
 
     # 2. Инвалидация кэша (если был)
     cache_key = f"movie:{movie_id}"
     await redis_client.delete(cache_key)
+    CACHE_INVALIDATIONS.inc()
     logger.info(f" Cache invalidated for movie {movie_id}")
 
     # 3. Публикация события в RabbitMQ
@@ -639,6 +777,7 @@ async def create_movie(movie: MovieCreate, _: Principal = Depends(require("movie
         Message(body=json.dumps(event).encode(), delivery_mode=2),
         routing_key=ROUTING_KEY
     )
+    EVENTS_PUBLISHED.inc()
     logger.info(f" Event published to RabbitMQ: {event}")
 
     return Movie(id=movie_id, **movie.model_dump())
@@ -655,9 +794,11 @@ async def get_movie(movie_id: int, _: Principal = Depends(require("movies:read")
     # Попытка чтения из кэша
     cached = await redis_client.get(cache_key)
     if cached:
+        CACHE_ACCESS.labels(result="hit").inc()
         logger.info(f" Cache HIT for movie {movie_id}")
         return Movie(**json.loads(cached))
 
+    CACHE_ACCESS.labels(result="miss").inc()
     # Cache MISS — читаем из БД
     row = await db_pool.fetchrow(
         "SELECT id, title, genre, duration_minutes FROM movies WHERE id = $1", movie_id
@@ -673,13 +814,13 @@ async def get_movie(movie_id: int, _: Principal = Depends(require("movies:read")
 
     return movie
 
-
+# читает все фильмы из БД и возвращает список
 @app.get("/movies", response_model=List[Movie])
 async def list_movies(_: Principal = Depends(require("movies:read"))):
     rows = await db_pool.fetch("SELECT id, title, genre, duration_minutes FROM movies")
     return [Movie(**dict(r)) for r in rows]
 
-
+# проверка живости
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
@@ -693,5 +834,11 @@ async def consume_messages(queue):
     async with queue.iterator() as queue_iter:
         async for message in queue_iter:
             async with message.process():
-                event = json.loads(message.body.decode())
+                try:
+                    event = json.loads(message.body.decode())
+                except ValueError:
+                    EVENTS_CONSUMED.labels(result="invalid").inc()
+                    logger.error("CONSUMER got malformed message, dropped")
+                    continue
+                EVENTS_CONSUMED.labels(result="ok").inc()
                 logger.info(f" CONSUMER RECEIVED EVENT: {event}")

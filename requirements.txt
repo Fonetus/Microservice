@@ -4,3 +4,4 @@ asyncpg==0.29.0
 redis==5.0.1
 aio-pika==9.3.1
 pydantic==2.5.2
+prometheus-client==0.20.0

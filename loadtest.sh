@@ -21,7 +21,7 @@ docker run --rm --network cinema_public_net --ip 10.10.1.8 \
   -v "$(pwd)/loadtest:/loadtest:ro" -v "$(pwd)/certs/live:/certs:ro" \
   -e LT_USER -e LT_PASSWORD \
   --entrypoint python cinema_booking_app \
-  /loadtest/loadtest.py https://10.10.1.2:8443 --cacert /certs/ca.crt \
+  /loadtest/loadtest.py https://10.10.1.3:8443 --cacert /certs/ca.crt \
   --duration "$DURATION" --concurrency "$CONC" --write-share "$WRITE" --label "$LABEL" | tee "$OUT"
 
 echo ""

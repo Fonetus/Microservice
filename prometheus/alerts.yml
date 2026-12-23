@@ -1,0 +1,108 @@
+# Правила технического мониторинга. Prometheus считает их каждые 15 с;
+# состояние видно в UI (вкладка Alerts) и на дашборде Grafana (панель «Активные тревоги»).
+# severity: critical - сбой, нужна реакция; warning - нештатная ситуация, нужно посмотреть.
+groups:
+  - name: availability
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "Prometheus не может собрать метрики {{ $labels.job }} ({{ $labels.instance }})"
+
+      - alert: AppReplicaDown
+        expr: haproxy_server_status{proxy="be_booking", state="UP"} == 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: "HAProxy вывел реплику {{ $labels.server }} из балансировки"
+
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "postgres_exporter не может подключиться к PostgreSQL"
+
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "redis_exporter не может подключиться к Redis"
+
+  - name: application
+    rules:
+      # Доля 5xx от всех ответов приложения (SLO: < 1%)
+      - alert: HttpServerErrors
+        expr: |
+          sum(rate(cinema_http_requests_total{status=~"5.."}[2m]))
+            / clamp_min(sum(rate(cinema_http_requests_total[2m])), 0.001) > 0.05
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Более 5% ответов 5xx (сейчас {{ $value | humanizePercentage }})"
+
+      # SLO: p95 GET /movies/{id} < 100 мс
+      - alert: SlowMovieReads
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(cinema_http_request_duration_seconds_bucket{endpoint="/movies/{movie_id}"}[5m]))) > 0.1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 GET /movies/{id} выше 100 мс ({{ $value | humanizeDuration }})"
+
+      - alert: LoginFailures
+        expr: sum(rate(cinema_login_attempts_total{result=~"failure|blocked"}[1m])) * 60 > 5
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Более 5 неудачных входов в минуту: возможен подбор пароля"
+
+      - alert: RabbitQueueBacklog
+        expr: sum(rabbitmq_queue_messages_ready) > 1000
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "В очередях RabbitMQ копится {{ $value }} сообщений: consumer не успевает"
+
+  - name: resources
+    rules:
+      - alert: HostHighCpu
+        expr: 1 - avg(rate(node_cpu_seconds_total{mode="idle"}[2m])) > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "CPU хоста загружен более чем на 90%"
+
+      - alert: HostLowMemory
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Свободной памяти на хосте меньше 10%"
+
+      - alert: HostDiskAlmostFull
+        expr: |
+          (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}) < 0.15
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "На {{ $labels.mountpoint }} свободно меньше 15% (порог из reliability.md: 85%)"
+
+      - alert: RedisMemoryHigh
+        expr: redis_memory_max_bytes > 0 and redis_memory_used_bytes / redis_memory_max_bytes > 0.8
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis занял более 80% maxmemory"
+
+      - alert: ContainerNearMemoryLimit
+        expr: |
+          container_memory_working_set_bytes{name=~"cinema_.*"}
+            / (container_spec_memory_limit_bytes{name=~"cinema_.*"} > 0) > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Контейнер {{ $labels.name }} использует более 90% лимита памяти"

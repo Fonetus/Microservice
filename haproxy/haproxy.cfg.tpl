@@ -3,8 +3,12 @@
 # в haproxy/haproxy.generated.cfg: именно этот файл монтируется в контейнер.
 #
 # ДЗ 7: весь входящий трафик только по TLS.
-#   клиент --TLS 1.2+--> [HAProxy: завершение TLS, сертификат edge] --TLS, проверка сертификата--> реплика
-# Открытого порта 8000 у HAProxy нет вообще. Сертификаты и CRL лежат в /certs (папка certs/live).
+#   клиент --TLS 1.2+--> [WAF: завершение TLS, ModSecurity/CRS, лимит 10 req/min]
+#                     --TLS, verify CA--> [HAProxy: балансировка]
+#                     --TLS, verify CA+CRL--> реплика
+# ДЗ 8: frontend слушает только внутренний адрес 10.10.2.14 - клиент из Public Zone
+# не может попасть сюда напрямую, минуя WAF. Открытого порта 8000 нет.
+# Сертификаты и CRL лежат в /certs (папка certs/live).
 
 global
     log stdout format raw local0
@@ -26,12 +30,15 @@ defaults
     timeout http-request 10s       # агрессивный таймаут против slowloris: заголовки запроса должны прийти за 10 с
     timeout http-keep-alive 5s
 
-# Единая точка входа (Public Zone): клиенты обращаются только сюда, только по HTTPS
+# Публичная точка входа теперь WAF (10.10.1.3). HAProxy доступен только из Internal Zone.
 frontend fe_booking
-    bind *:8443 ssl crt /certs/edge.pem
-    # Адрес клиента для ACL приложения. Заголовок ПЕРЕЗАПИСЫВАЕТСЯ: то, что прислал сам клиент, отбрасывается,
-    # иначе можно было бы подделать X-Forwarded-For и обойти ACL.
+    bind 10.10.2.14:8443 ssl crt /certs/edge.pem
+    # WAF завершает TLS и кладёт реальный адрес клиента в X-Real-IP. Перезаписываем
+    # X-Forwarded-For этим значением: подставленный клиентом XFF отбрасывается ещё на WAF,
+    # а приложение по-прежнему видит настоящий IP и корректно применяет свой ACL.
+    # Первая строка - fallback на случай внутреннего зонда без X-Real-IP.
     http-request set-header X-Forwarded-For %[src]
+    http-request set-header X-Forwarded-For %[req.hdr(X-Real-IP)] if { req.hdr(X-Real-IP) -m found }
     http-request set-header X-Forwarded-Proto https
     default_backend be_booking
 
@@ -54,3 +61,11 @@ listen stats
     stats enable
     stats uri /stats
     stats refresh 5s
+
+# ДЗ 9: встроенный Prometheus-экспортер HAProxy. Слушает только внутренний адрес,
+# метрики отдают состояние бэкенда и каждой реплики (session rate, queue, health).
+frontend fe_prometheus
+    bind 10.10.2.14:8405
+    no log
+    http-request use-service prometheus-exporter if { path /metrics }
+    http-request deny

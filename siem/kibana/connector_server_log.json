@@ -1,0 +1,6 @@
+{
+  "name": "Cinema: журнал сервера Kibana",
+  "connector_type_id": ".server-log",
+  "config": {},
+  "secrets": {}
+}

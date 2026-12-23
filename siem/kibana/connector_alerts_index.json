@@ -1,0 +1,10 @@
+{
+  "name": "Cinema: индекс уведомлений ИБ",
+  "connector_type_id": ".index",
+  "config": {
+    "index": "cinema-security-alerts",
+    "refresh": true,
+    "executionTimeField": "@timestamp"
+  },
+  "secrets": {}
+}

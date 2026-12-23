@@ -1,0 +1,70 @@
+{
+  "name": "[ВАРНИНГ] Нештатная активность: подбор пароля / отказы доступа",
+  "tags": [
+    "cinema",
+    "warning",
+    "security"
+  ],
+  "rule_type_id": ".es-query",
+  "consumer": "stackAlerts",
+  "schedule": {
+    "interval": "30s"
+  },
+  "enabled": true,
+  "params": {
+    "searchType": "esQuery",
+    "index": [
+      "cinema-logs-*"
+    ],
+    "timeField": "@timestamp",
+    "esQuery": "{\"query\": {\"bool\": {\"filter\": [{\"match\": {\"cinema.component\": \"booking_app\"}}, {\"match\": {\"app.logger\": \"security\"}}, {\"match\": {\"app.level\": \"WARNING\"}}]}}}",
+    "size": 20,
+    "thresholdComparator": ">=",
+    "threshold": [
+      5
+    ],
+    "timeWindowSize": 1,
+    "timeWindowUnit": "m",
+    "excludeHitsFromPreviousRun": true,
+    "aggType": "count",
+    "groupBy": "all"
+  },
+  "actions": [
+    {
+      "id": "7f3b2c1e-8a4d-4f6b-9c2e-1a5d3e7f9b01",
+      "group": "query matched",
+      "frequency": {
+        "summary": false,
+        "notify_when": "onActionGroupChange",
+        "throttle": null
+      },
+      "params": {
+        "level": "warn",
+        "message": "CINEMA WARNING: 5 и более событий журнала безопасности (неудачный вход, блокировка входа, отказ ACL/RBAC) за минуту. Правило '{{rule.name}}': найдено {{context.value}} событий за {{rule.params.timeWindowSize}}{{rule.params.timeWindowUnit}} ({{context.conditions}}). Время: {{context.date}}"
+      }
+    },
+    {
+      "id": "7f3b2c1e-8a4d-4f6b-9c2e-1a5d3e7f9b02",
+      "group": "query matched",
+      "frequency": {
+        "summary": false,
+        "notify_when": "onActionGroupChange",
+        "throttle": null
+      },
+      "params": {
+        "documents": [
+          {
+            "severity": "warning",
+            "rule": "{{rule.name}}",
+            "rule_id": "{{rule.id}}",
+            "matched": "{{context.value}}",
+            "conditions": "{{context.conditions}}",
+            "detected_at": "{{context.date}}",
+            "description": "5 и более событий журнала безопасности (неудачный вход, блокировка входа, отказ ACL/RBAC) за минуту",
+            "kibana_link": "{{context.link}}"
+          }
+        ]
+      }
+    }
+  ]
+}

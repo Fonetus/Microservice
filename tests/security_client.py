@@ -2,7 +2,8 @@
 """Клиент проверок безопасности (ДЗ 7). Только стандартная библиотека; запускается test_security.sh
 в контейнере из образа приложения, чтобы клиент имел заданный IP-адрес в Public Zone.
 
-Окружение: BASE (например https://10.10.1.2:8443), CA (путь к ca.crt), ADMIN_USER, ADMIN_PASSWORD.
+Окружение: BASE (например https://10.10.1.3:8443 — ДЗ 8, вход через WAF), CA (путь к ca.crt),
+ADMIN_USER, ADMIN_PASSWORD.
 Команды:
   rbac                       полный набор проверок RBAC (создаёт и в конце удаляет тестовых пользователей)
   tls                        проверки TLS (цепочка, отказ без CA, открытый HTTP на TLS-порту)
@@ -11,6 +12,8 @@
   acl-add <allow|deny> <cidr>   добавить правило ACL от имени admin; печатает HTTP-код и id правила
   acl-del <id>               удалить правило ACL
   acl-list                   вывести правила ACL
+  raw <method> <path> [UA]   один запрос, печатает только код (проверки WAF, ДЗ 8)
+  burst <n> <method> <path>  n запросов подряд в одном процессе: проверка лимита 10 req/min
 """
 import http.client
 import json
@@ -21,7 +24,7 @@ import ssl
 import sys
 from urllib.parse import urlparse
 
-BASE = os.environ.get("BASE", "https://10.10.1.2:8443")
+BASE = os.environ.get("BASE", "https://10.10.1.3:8443")
 CA = os.environ.get("CA", "/certs/ca.crt")
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
@@ -202,6 +205,17 @@ def main():
     elif cmd == "probe":
         h = {"X-Forwarded-For": os.environ["PROBE_XFF"]} if os.environ.get("PROBE_XFF") else None
         print(call("GET", "/movies", headers=h)[0])
+        return
+    elif cmd == "raw":
+        # Проверки WAF: один запрос, на выходе только HTTP-код.
+        ua = sys.argv[4] if len(sys.argv) > 4 else None
+        h = {"User-Agent": ua} if ua else None
+        print(call(sys.argv[2], sys.argv[3], headers=h)[0])
+        return
+    elif cmd == "burst":
+        # Лимит 10 req/min: все запросы в одном процессе, без задержек между docker run.
+        n = int(sys.argv[2])
+        print(" ".join(str(call(sys.argv[3], sys.argv[4])[0]) for _ in range(n)))
         return
     elif cmd in ("acl-add", "acl-del", "acl-list"):
         admin = login(ADMIN_USER, ADMIN_PASSWORD)

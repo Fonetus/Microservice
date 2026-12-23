@@ -1,10 +1,11 @@
 #!/bin/bash
-# Учебная PKI проекта: свой CA, два листовых сертификата (edge - для HAProxy, app - для реплик),
+# Учебная PKI проекта: свой CA, листовые сертификаты (edge - для WAF и HAProxy, app - для реплик,
+# siem - для Elasticsearch в Log Zone: по TLS к нему ходят Kibana и Filebeat),
 # отзыв сертификатов и список отзыва (CRL). Нужен только openssl.
 #
 #   ./certs/pki.sh init                 создать CA и выпустить оба сертификата (один раз)
-#   ./certs/pki.sh issue edge|app|all   выпустить сертификат заново (плановая замена, 90 дней)
-#   ./certs/pki.sh revoke edge|app|файл.crt [причина]   отозвать сертификат и обновить CRL
+#   ./certs/pki.sh issue edge|app|siem|all   выпустить сертификат заново (плановая замена, 90 дней)
+#   ./certs/pki.sh revoke edge|app|siem|файл.crt [причина]   отозвать сертификат и обновить CRL
 #   ./certs/pki.sh crl                  перевыпустить список отзыва (CRL живёт 365 дней)
 #   ./certs/pki.sh status               сроки действия сертификатов и CRL
 #
@@ -29,12 +30,13 @@ command -v openssl >/dev/null || { echo "Нужен openssl"; exit 1; }
 # Что попадает в сертификат (subjectAltName). Современные клиенты проверяют SAN, а не CN.
 san_for() {
   case $1 in
-    edge) echo "DNS:cinema.local,DNS:localhost,IP:127.0.0.1,IP:10.10.1.2,IP:10.10.2.14" ;;
+    edge) echo "DNS:cinema.local,DNS:localhost,IP:127.0.0.1,IP:10.10.1.2,IP:10.10.1.3,IP:10.10.2.14" ;;
     app)  echo "DNS:cinema-app,DNS:localhost,IP:127.0.0.1" ;;
-    *) echo "неизвестный сертификат: $1 (edge или app)" >&2; exit 1 ;;
+    siem) echo "DNS:cinema-siem,DNS:localhost,IP:127.0.0.1,IP:10.10.5.2" ;;
+    *) echo "неизвестный сертификат: $1 (edge, app или siem)" >&2; exit 1 ;;
   esac
 }
-cn_for() { case $1 in edge) echo cinema.local ;; app) echo cinema-app ;; esac; }
+cn_for() { case $1 in edge) echo cinema.local ;; app) echo cinema-app ;; siem) echo cinema-siem ;; esac; }
 
 init_ca() {
   if [ -f $CA/ca.key ]; then echo "CA уже существует ($CA/ca.crt)"; return; fi
@@ -94,7 +96,7 @@ revoke() {
 status() {
   echo "CA:   $(openssl x509 -in $LIVE/ca.crt -noout -subject -enddate | tr '\n' ' ')"
   local now; now=$(date +%s)
-  for n in edge app; do
+  for n in edge app siem; do
     [ -f $LIVE/$n.crt ] || { echo "$n: нет сертификата"; continue; }
     local end left
     end=$(openssl x509 -in $LIVE/$n.crt -noout -enddate | cut -d= -f2)
@@ -109,11 +111,11 @@ status() {
 }
 
 case "${1:-}" in
-  init)   init_ca; issue edge; issue app ;;
+  init)   init_ca; issue edge; issue app; issue siem ;;
   issue)  [ -f $CA/ca.key ] || { echo "Сначала: ./certs/pki.sh init"; exit 1; }
-          case "${2:-}" in all) issue edge; issue app ;; edge|app) issue "$2" ;; *) echo "issue edge|app|all"; exit 1 ;; esac ;;
-  revoke) [ -n "${2:-}" ] || { echo "revoke edge|app [причина]"; exit 1; }; revoke "$2" "${3:-keyCompromise}" ;;
+          case "${2:-}" in all) issue edge; issue app; issue siem ;; edge|app|siem) issue "$2" ;; *) echo "issue edge|app|siem|all"; exit 1 ;; esac ;;
+  revoke) [ -n "${2:-}" ] || { echo "revoke edge|app|siem [причина]"; exit 1; }; revoke "$2" "${3:-keyCompromise}" ;;
   crl)    gen_crl; echo "CRL обновлён" ;;
   status) status ;;
-  *) sed -n '2,13p' "$0"; exit 1 ;;
+  *) sed -n '2,14p' "$0"; exit 1 ;;
 esac

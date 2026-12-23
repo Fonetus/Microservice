@@ -1,0 +1,70 @@
+{
+  "name": "[АЛЕРТ] Сбой компонента Cinema Booking",
+  "tags": [
+    "cinema",
+    "alert",
+    "failure"
+  ],
+  "rule_type_id": ".es-query",
+  "consumer": "stackAlerts",
+  "schedule": {
+    "interval": "30s"
+  },
+  "enabled": true,
+  "params": {
+    "searchType": "esQuery",
+    "index": [
+      "cinema-logs-*"
+    ],
+    "timeField": "@timestamp",
+    "esQuery": "{\"query\": {\"bool\": {\"minimum_should_match\": 1, \"should\": [{\"bool\": {\"filter\": [{\"match\": {\"cinema.component\": \"haproxy\"}}, {\"bool\": {\"minimum_should_match\": 1, \"should\": [{\"match_phrase\": {\"message\": \"is DOWN\"}}, {\"match_phrase\": {\"message\": \"has no server available\"}}]}}]}}, {\"bool\": {\"filter\": [{\"match\": {\"cinema.component\": \"booking_app\"}}, {\"bool\": {\"minimum_should_match\": 1, \"should\": [{\"match\": {\"app.level\": \"ERROR\"}}, {\"match\": {\"app.level\": \"CRITICAL\"}}]}}]}}, {\"bool\": {\"filter\": [{\"match\": {\"cinema.component\": \"postgres\"}}, {\"bool\": {\"minimum_should_match\": 1, \"should\": [{\"match_phrase\": {\"message\": \"PANIC\"}}, {\"match_phrase\": {\"message\": \"database system is shut down\"}}, {\"match_phrase\": {\"message\": \"terminating any other active server processes\"}}]}}]}}, {\"bool\": {\"filter\": [{\"match\": {\"cinema.component\": \"redis\"}}, {\"match_phrase\": {\"message\": \"ready to exit\"}}]}}, {\"bool\": {\"filter\": [{\"match\": {\"cinema.component\": \"rabbitmq\"}}, {\"bool\": {\"minimum_should_match\": 1, \"should\": [{\"match_phrase\": {\"message\": \"stopped TCP listener\"}}, {\"match_phrase\": {\"message\": \"Stopping RabbitMQ applications\"}}]}}]}}]}}}",
+    "size": 20,
+    "thresholdComparator": ">",
+    "threshold": [
+      0
+    ],
+    "timeWindowSize": 1,
+    "timeWindowUnit": "m",
+    "excludeHitsFromPreviousRun": true,
+    "aggType": "count",
+    "groupBy": "all"
+  },
+  "actions": [
+    {
+      "id": "7f3b2c1e-8a4d-4f6b-9c2e-1a5d3e7f9b01",
+      "group": "query matched",
+      "frequency": {
+        "summary": false,
+        "notify_when": "onActionGroupChange",
+        "throttle": null
+      },
+      "params": {
+        "level": "error",
+        "message": "CINEMA CRITICAL: сбой компонента: HAProxy вывел реплику из балансировки, приложение пишет ERROR или остановилось хранилище. Правило '{{rule.name}}': найдено {{context.value}} событий за {{rule.params.timeWindowSize}}{{rule.params.timeWindowUnit}} ({{context.conditions}}). Время: {{context.date}}"
+      }
+    },
+    {
+      "id": "7f3b2c1e-8a4d-4f6b-9c2e-1a5d3e7f9b02",
+      "group": "query matched",
+      "frequency": {
+        "summary": false,
+        "notify_when": "onActionGroupChange",
+        "throttle": null
+      },
+      "params": {
+        "documents": [
+          {
+            "severity": "critical",
+            "rule": "{{rule.name}}",
+            "rule_id": "{{rule.id}}",
+            "matched": "{{context.value}}",
+            "conditions": "{{context.conditions}}",
+            "detected_at": "{{context.date}}",
+            "description": "сбой компонента: HAProxy вывел реплику из балансировки, приложение пишет ERROR или остановилось хранилище",
+            "kibana_link": "{{context.link}}"
+          }
+        ]
+      }
+    }
+  ]
+}

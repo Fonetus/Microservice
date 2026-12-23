@@ -1,0 +1,82 @@
+# Конфигурация Prometheus. run.sh подставляет список реплик приложения
+# вместо __APP_TARGETS__ и сохраняет результат в prometheus/prometheus.generated.yml.
+#
+# Что собираем (встроенные метрики всех систем стенда):
+#   node            - Linux хоста Docker: CPU, память, диски, сеть (node_exporter)
+#   cadvisor        - каждый контейнер стенда: CPU, память, сеть, перезапуски (cAdvisor)
+#   postgres        - PostgreSQL: соединения, транзакции, блокировки (postgres_exporter)
+#   redis           - Redis: память, команды, попадания в кэш (redis_exporter)
+#   rabbitmq        - RabbitMQ: очереди, сообщения, соединения (встроенный плагин)
+#   haproxy         - HAProxy: frontend/backend/server, health checks (встроенный exporter)
+#   nginx_waf       - NGINX WAF: соединения и запросы (stub_status -> nginx exporter)
+#   cinema_app      - свои метрики приложения (prometheus_client, порт 8001 каждой реплики)
+#   prometheus, grafana - метрики самой подсистемы мониторинга
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    env: cinema_booking_lab
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels: {zone: monitor}
+
+  # Linux хоста Docker (на Windows - виртуальная машина WSL2 Docker Desktop)
+  - job_name: node
+    static_configs:
+      - targets: ["10.10.4.3:9100"]
+        labels: {zone: monitor}
+
+  # Linux-метрики каждого контейнера (cgroups). Оставляем только контейнеры стенда.
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["10.10.4.4:8080"]
+        labels: {zone: monitor}
+    metric_relabel_configs:
+      - source_labels: [name]
+        regex: "cinema_.*|"
+        action: keep
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["10.10.4.5:9187"]
+        labels: {zone: data}
+
+  - job_name: redis
+    static_configs:
+      - targets: ["10.10.4.6:9121"]
+        labels: {zone: data}
+
+  - job_name: nginx_waf
+    static_configs:
+      - targets: ["10.10.4.7:9113"]
+        labels: {zone: public}
+
+  - job_name: haproxy
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["10.10.2.14:8405"]
+        labels: {zone: public}
+
+  - job_name: rabbitmq
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["10.10.3.4:15692"]
+        labels: {zone: data}
+
+  - job_name: grafana
+    static_configs:
+      - targets: ["10.10.4.8:3000"]
+        labels: {zone: monitor}
+
+  # Свои метрики приложения (каждая реплика слушает 8001 в Internal Zone)
+  - job_name: cinema_app
+    static_configs:
+      - targets: [__APP_TARGETS__]
+        labels: {zone: internal}

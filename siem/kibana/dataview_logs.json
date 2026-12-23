@@ -1,0 +1,9 @@
+{
+  "override": true,
+  "data_view": {
+    "id": "cinema-logs",
+    "name": "Cinema: журналы всех компонентов",
+    "title": "cinema-logs-*",
+    "timeFieldName": "@timestamp"
+  }
+}

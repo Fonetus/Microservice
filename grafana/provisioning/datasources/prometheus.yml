@@ -1,0 +1,13 @@
+# Источник данных Grafana: Prometheus в Monitor Zone. Создаётся при старте Grafana
+# (provisioning), руками в UI ничего настраивать не нужно.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://10.10.4.2:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s

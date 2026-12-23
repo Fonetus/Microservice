@@ -1,0 +1,9 @@
+{
+  "override": true,
+  "data_view": {
+    "id": "cinema-security-alerts",
+    "name": "Cinema: уведомления ИБ (алерты и варнинги)",
+    "title": "cinema-security-alerts",
+    "timeFieldName": "@timestamp"
+  }
+}

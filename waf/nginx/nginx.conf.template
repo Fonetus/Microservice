@@ -1,0 +1,38 @@
+load_module modules/ngx_http_modsecurity_module.so;
+# allows to add cors headers when replying with 403
+load_module modules/ngx_http_headers_more_filter_module.so;
+
+worker_processes ${NGINX_WORKER_PROCESSES};
+pid /tmp/nginx.pid;
+
+events {
+    worker_connections ${WORKER_CONNECTIONS};
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    client_body_timeout ${CLIENT_BODY_TIMEOUT};
+    keepalive_timeout ${KEEPALIVE_TIMEOUT};
+    sendfile on;
+    http2 ${HTTP2};
+
+    port_in_redirect ${NGINX_PORT_IN_REDIRECT};
+
+    resolver RESOLVERS RESOLVER_CONFIG;
+
+    # ===== ДЗ 8: лимит 10 запросов в минуту с одного IP =====
+    # WAF завершает TLS сам, поэтому $remote_addr — это реальный адрес клиента,
+    # а не адрес прокси. Ключом служит он же.
+    # Пустое значение ключа означает «не учитывать»: исключение для стендового
+    # админа 10.10.1.8, иначе проверки ДЗ 7 (десятки запросов подряд) уперлись бы
+    # в лимит. В боевой системе вместо IP-исключения лучше ключ IP+cookie/токен.
+    map $remote_addr $waf_limit_key {
+        default   $remote_addr;
+        10.10.1.8 "";
+    }
+    limit_req_zone $waf_limit_key zone=waf_rate:10m rate=10r/m;
+    limit_req_status 429;
+
+    include /etc/nginx/conf.d/*.conf;
+}

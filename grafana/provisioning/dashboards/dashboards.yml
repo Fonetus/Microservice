@@ -1,0 +1,10 @@
+# Дашборды из папки grafana/dashboards подхватываются автоматически.
+apiVersion: 1
+providers:
+  - name: cinema
+    folder: Cinema Booking
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

@@ -9,8 +9,12 @@ __pycache__/
 
 # Сгенерированный конфиг HAProxy и результаты нагрузочных тестов
 haproxy/haproxy.generated.cfg
+prometheus/prometheus.generated.yml
 loadtest/results/
 
 # Сертификаты и ключи (генерируются ./certs/pki.sh, в репозиторий не попадают)
 certs/ca/
 certs/live/
+
+# Мониторинг: сгенерированные секреты (пароль elastic, ключ Kibana, пароль Grafana)
+siem/.secrets/

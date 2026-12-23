@@ -1,0 +1,110 @@
+# Filebeat: сбор журналов ВСЕХ контейнеров стенда и отправка в Elasticsearch.
+#
+# Откуда: том docker_logs, куда сборщик cinema_logshipper (siem/logshipper.py)
+#   пишет журналы контейнеров через Docker Engine API в формате
+#   /var/lib/docker/containers/<id>/<id>-json.log. Так работает и на Docker Desktop/WSL2,
+#   где bind-mount /var/lib/docker/containers с хоста может быть пустым.
+# Чьи: add_docker_metadata по ID из пути находит имя контейнера (нужен docker.sock, только чтение);
+#   события не-стендовых контейнеров отбрасываются, остаются все cinema_*:
+#   WAF, HAProxy, реплики, PostgreSQL, Redis, RabbitMQ, экспортеры, Prometheus, Grafana,
+#   а также сами Elasticsearch, Kibana и Filebeat.
+# Куда: индекс cinema-logs-ГГГГ.ММ.ДД в Elasticsearch (10.10.5.2) по TLS (сертификат siem проверяется
+#   по CA проекта), под пользователем cinema_filebeat, у которого есть только право записи в cinema-logs-*.
+
+filebeat.inputs:
+  - type: container
+    id: cinema-docker-logs
+    paths:
+      - /var/lib/docker/containers/*/*.log
+    stream: all
+
+processors:
+  - add_docker_metadata:
+      host: "unix:///var/run/docker.sock"
+  # Только контейнеры стенда
+  - drop_event:
+      when:
+        not:
+          regexp:
+            container.name: "^cinema_"
+  # Шум: health checks HAProxy и Docker к /health каждые 2-30 секунд
+  - drop_event:
+      when:
+        and:
+          - regexp:
+              container.name: "^cinema_booking_app_"
+          - contains:
+              message: "GET /health HTTP"
+  # Компонент системы - короткое имя для фильтров в Kibana
+  - copy_fields:
+      fields:
+        - from: container.name
+          to: cinema.component
+      fail_on_error: false
+      ignore_missing: true
+  - script:
+      lang: javascript
+      source: |
+        function process(event) {
+          var n = event.Get("cinema.component");
+          if (!n) return;
+          n = String(n).replace(/^cinema_/, "").replace(/_[0-9]+$/, "");
+          event.Put("cinema.component", n);
+          var zones = {waf: "public", haproxy: "public", booking_app: "internal",
+                       postgres: "data", redis: "data", rabbitmq: "data",
+                       elasticsearch: "log", kibana: "log", filebeat: "log"};
+          event.Put("cinema.zone", zones[n] || "monitor");
+        }
+  # Приложение пишет JSON (app.py: JsonLogFormatter) -> поля app.level, app.logger, app.event, app.kv.*
+  - decode_json_fields:
+      when:
+        and:
+          - regexp:
+              container.name: "^cinema_booking_app_"
+          - regexp:
+              message: "^\\{"
+      fields: ["message"]
+      target: "app"
+      max_depth: 3
+      add_error_key: true
+  # ModSecurity пишет аудит WAF в JSON (MODSEC_AUDIT_LOG_FORMAT=JSON) -> поле modsec.*
+  - decode_json_fields:
+      when:
+        and:
+          - equals:
+              container.name: "cinema_waf"
+          - regexp:
+              message: "^\\{\"transaction\""
+      fields: ["message"]
+      target: "modsec"
+      max_depth: 4
+      add_error_key: false
+
+output.elasticsearch:
+  hosts: ["https://10.10.5.2:9200"]
+  username: "${FILEBEAT_USER}"
+  password: "${FILEBEAT_PASSWORD}"
+  ssl.certificate_authorities: ["/certs/ca.crt"]
+  ssl.verification_mode: full
+  index: "cinema-logs-%{+yyyy.MM.dd}"
+
+# Свой шаблон индекса (имя и шаблон имени), без ILM: учебный стенд, хранение ограничено томом
+setup.template.name: "cinema-logs"
+setup.template.pattern: "cinema-logs-*"
+setup.template.settings:
+  index.number_of_shards: 1
+  index.number_of_replicas: 0
+setup.ilm.enabled: false
+# Свои поля - keyword: по ним фильтруют правила Kibana и строятся агрегации в Discover
+setup.template.append_fields:
+  - {name: cinema.component, type: keyword}
+  - {name: cinema.zone,      type: keyword}
+  - {name: app.level,        type: keyword}
+  - {name: app.logger,       type: keyword}
+  - {name: app.event,        type: keyword}
+  - {name: app.instance,     type: keyword}
+  - {name: app.service,      type: keyword}
+  - {name: app.msg,          type: text}
+
+logging.level: info
+logging.to_stderr: true
